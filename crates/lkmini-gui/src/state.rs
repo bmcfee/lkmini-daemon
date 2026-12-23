@@ -83,10 +83,9 @@ impl GuiState {
         let active_profile = config
             .resolve_initial_profile(None)
             .unwrap_or_else(|_| "default".to_string());
-        let (active_bank, active_pot_mode) = config
-            .profiles
-            .get(&active_profile)
-            .map(|p| {
+        let (active_bank, active_pot_mode) = config.profiles.get(&active_profile).map_or_else(
+            || (String::new(), PotMode::Device),
+            |p| {
                 let b_idx = p.initial_bank_index();
                 (
                     p.banks
@@ -95,8 +94,8 @@ impl GuiState {
                         .unwrap_or_default(),
                     p.default_pot_mode,
                 )
-            })
-            .unwrap_or_else(|| (String::new(), PotMode::Device));
+            },
+        );
 
         let mut state = Self {
             daemon_connected: false,
@@ -191,6 +190,36 @@ impl GuiState {
             client.send(GuiToDaemon::ClearLedPreview);
         }
         self.preview_active = false;
+    }
+
+    /// Find or create an exact `(pot_mode, pad_bank)` pot bank slot. When creating a new
+    /// narrower override from an existing `seed_from` bank, clones its takeover & pot entries
+    /// so shared pot banks used by other pad banks are never mutated destructively.
+    pub fn ensure_pot_bank_exact(
+        &mut self,
+        pot_mode: Option<PotMode>,
+        pad_bank: Option<String>,
+        seed_from: Option<usize>,
+    ) -> Option<usize> {
+        let profile = self.active_profile_mut()?;
+        if let Some(existing) = profile
+            .pot_banks
+            .iter()
+            .position(|pb| pb.pot_mode == pot_mode && pb.pad_bank == pad_bank)
+        {
+            return Some(existing);
+        }
+        let (takeover, pots) = seed_from
+            .and_then(|idx| profile.pot_banks.get(idx))
+            .map(|src| (src.takeover, src.pots.clone()))
+            .unwrap_or_default();
+        profile.pot_banks.push(lkmini_core::config::PotBankConfig {
+            pot_mode,
+            pad_bank,
+            takeover,
+            pots,
+        });
+        Some(profile.pot_banks.len() - 1)
     }
 
     /// Delete the active bank (when > 1 bank exists) and clean up dangling `BankSelect` / `pot_banks`.
@@ -531,8 +560,7 @@ impl GuiState {
             .label
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("Pot {}", pot + 1));
+            .map_or_else(|| format!("Pot {}", pot + 1), ToString::to_string);
         (title, sub)
     }
 
@@ -705,5 +733,46 @@ mod tests {
         assert!(st.draft_config.validate().is_ok());
         assert!(st.active_profile_ref().unwrap().pot_banks.is_empty());
         assert!(st.active_profile_ref().unwrap().banks[0].pads.is_empty());
+    }
+
+    #[test]
+    fn ensure_pot_bank_exact_narrows_scope_without_mutating_shared_bank() {
+        let dir = std::env::temp_dir().join(format!("lkmini-gui-potscope-{}", std::process::id()));
+        let mut st = GuiState::new_offline(dir.join("missing.toml"), false);
+
+        // Seed a shared Device pot bank
+        let shared_idx = st
+            .ensure_pot_bank_exact(Some(PotMode::Device), None, None)
+            .unwrap();
+        st.active_profile_mut().unwrap().pot_banks[shared_idx]
+            .pots
+            .push(lkmini_core::config::PotEntry {
+                pot: 0,
+                label: Some("FX 1".to_string()),
+                action: PotAction::Osc {
+                    address: "/fxparam/1/value".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    feedback_address: None,
+                },
+            });
+
+        // Narrow to (Device, bank_1) seeded from shared_idx -> creates a new bank without altering shared
+        let bank_idx = st
+            .ensure_pot_bank_exact(
+                Some(PotMode::Device),
+                Some("bank_1".to_string()),
+                Some(shared_idx),
+            )
+            .unwrap();
+        assert_ne!(bank_idx, shared_idx);
+        let profile = st.active_profile_ref().unwrap();
+        assert_eq!(profile.pot_banks.len(), 2);
+        assert_eq!(profile.pot_banks[shared_idx].pad_bank, None);
+        assert_eq!(
+            profile.pot_banks[bank_idx].pad_bank.as_deref(),
+            Some("bank_1")
+        );
+        assert_eq!(profile.pot_banks[bank_idx].pots.len(), 1);
     }
 }

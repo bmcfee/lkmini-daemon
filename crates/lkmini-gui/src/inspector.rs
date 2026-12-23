@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, Vec2};
 use lkmini_core::config::{
-    ButtonAction, ButtonEntry, Color, OscArgValue, PadAction, PadEntry, PotAction, PotBankConfig,
-    PotEntry, TakeoverMode, TriggerMode, VelocityMode,
+    ButtonAction, ButtonEntry, Color, OscArgValue, PadAction, PadEntry, PotAction, PotEntry,
+    TakeoverMode, TriggerMode, VelocityMode,
 };
 use lkmini_core::palette::palette_rgb;
 use lkmini_core::presets::{presets_for, OscPresetGroup, OscPresetKind};
@@ -343,6 +343,7 @@ fn show_pad_inspector(ui: &mut egui::Ui, pad: u8, state: &mut GuiState, client: 
             });
             changed |= edit_trigger_mode(ui, mode);
             changed |= edit_osc_args_list(ui, "Args (Press / On)", args);
+            changed |= edit_optional_osc_off_args(ui, "pad_off_args", off_args);
             changed |= edit_optional_osc_feedback(ui, feedback_address);
             changed |= edit_led_mode(ui, "Active LED Mode", led_mode_active);
             active_led_mode_for_preview = *led_mode_active;
@@ -505,12 +506,9 @@ fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
             PotScope::PotModeAndBank | PotScope::BankOnly => Some(state.active_bank.clone()),
             PotScope::PotModeOnly | PotScope::Global => None,
         };
-        if let Some(idx) = resolved_idx {
-            if let Some(profile) = state.active_profile_mut() {
-                profile.pot_banks[idx].pot_mode = pm;
-                profile.pot_banks[idx].pad_bank = pb_name;
-            }
-        }
+        // Non-destructively create or select the exact scope slot (seeding from resolved bank if narrowing).
+        let _ = state.ensure_pot_bank_exact(pm, pb_name, resolved_idx);
+        return;
     }
 
     // Soft-takeover mode override for this pot bank
@@ -686,29 +684,17 @@ fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
 }
 
 fn ensure_pot_bank(state: &mut GuiState, scope: PotScope) -> usize {
-    let pot_mode = state.active_pot_mode;
-    let bank_name = state.active_bank.clone();
-    if let Some(idx) = state
-        .active_profile_ref()
-        .and_then(|p| p.resolve_pot_bank(pot_mode, &bank_name))
-    {
-        return idx;
-    }
-    let pb = PotBankConfig {
-        pot_mode: match scope {
-            PotScope::PotModeOnly | PotScope::PotModeAndBank => Some(pot_mode),
-            PotScope::BankOnly | PotScope::Global => None,
-        },
-        pad_bank: match scope {
-            PotScope::PotModeAndBank | PotScope::BankOnly => Some(bank_name),
-            PotScope::PotModeOnly | PotScope::Global => None,
-        },
-        takeover: None,
-        pots: Vec::new(),
+    let pot_mode = match scope {
+        PotScope::PotModeOnly | PotScope::PotModeAndBank => Some(state.active_pot_mode),
+        PotScope::BankOnly | PotScope::Global => None,
     };
-    let profile = state.active_profile_mut().expect("active profile exists");
-    profile.pot_banks.push(pb);
-    profile.pot_banks.len() - 1
+    let pad_bank = match scope {
+        PotScope::PotModeAndBank | PotScope::BankOnly => Some(state.active_bank.clone()),
+        PotScope::PotModeOnly | PotScope::Global => None,
+    };
+    state
+        .ensure_pot_bank_exact(pot_mode, pad_bank, None)
+        .expect("active profile exists")
 }
 
 fn set_pot_entry(state: &mut GuiState, pb_idx: usize, pot: u8, new_entry: Option<PotEntry>) {
@@ -970,7 +956,8 @@ fn show_button_inspector(
                 changed |= ui.text_edit_singleline(address).changed();
             });
             changed |= edit_trigger_mode(ui, mode);
-            changed |= edit_osc_args_list(ui, "Args", args);
+            changed |= edit_osc_args_list(ui, "Args (Press / On)", args);
+            changed |= edit_optional_osc_off_args(ui, "btn_off_args", off_args);
             changed |= edit_optional_osc_feedback(ui, feedback_address);
             changed |= edit_led_mode(ui, "Active LED Mode", led_mode_active);
             if let Some(addr) = btn_addr {
@@ -1258,6 +1245,32 @@ fn edit_led_mode(ui: &mut egui::Ui, label: &str, mode: &mut LedMode) -> bool {
             .selectable_value(mode, LedMode::Pulsing, "Pulsing")
             .changed();
     });
+    changed
+}
+
+fn edit_optional_osc_off_args(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    off_args: &mut Option<Vec<OscArgValue>>,
+) -> bool {
+    let mut changed = false;
+    let mut enabled = off_args.is_some();
+    if ui
+        .checkbox(&mut enabled, "Custom Off / Release Args")
+        .changed()
+    {
+        if enabled {
+            *off_args = Some(vec![OscArgValue::Float(0.0)]);
+        } else {
+            *off_args = None;
+        }
+        changed = true;
+    }
+    if let Some(list) = off_args.as_mut() {
+        ui.indent(id_salt, |ui| {
+            changed |= edit_osc_args_list(ui, "Off / Release Args", list);
+        });
+    }
     changed
 }
 

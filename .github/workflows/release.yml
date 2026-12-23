@@ -109,6 +109,7 @@ jobs:
           Priority: optional
           Architecture: ${DEB_ARCH}
           Depends: libasound2t64 | libasound2
+          Recommends: libgl1, libx11-6 | libwayland-client0
           Maintainer: lkmini-daemon contributors
           Description: Standalone Linux MIDI/OSC daemon and GUI for Novation Launchkey Mini MK3
            Binds exclusively to Launchkey Mini MK3 Port 2 (DAW), exposing ALSA

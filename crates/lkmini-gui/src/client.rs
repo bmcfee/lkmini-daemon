@@ -102,28 +102,25 @@ fn run_client_loop(
     let mut was_connected = false;
 
     while !shutdown.load(Ordering::Relaxed) {
-        match UnixStream::connect(socket_path) {
-            Ok(stream) => {
-                debug!(path = %socket_path.display(), "connected to lkmini-daemon IPC socket");
-                was_connected = true;
-                notify(evt_tx, ctx, ClientEvent::Connected);
+        if let Ok(stream) = UnixStream::connect(socket_path) {
+            debug!(path = %socket_path.display(), "connected to lkmini-daemon IPC socket");
+            was_connected = true;
+            notify(evt_tx, ctx, ClientEvent::Connected);
 
-                run_connected_session(stream, cmd_rx, evt_tx, shutdown, ctx);
+            run_connected_session(stream, cmd_rx, evt_tx, shutdown, ctx);
 
-                if !shutdown.load(Ordering::Relaxed) {
-                    debug!("disconnected from lkmini-daemon IPC socket");
-                    was_connected = false;
-                    notify(evt_tx, ctx, ClientEvent::Disconnected);
-                }
+            if !shutdown.load(Ordering::Relaxed) {
+                debug!("disconnected from lkmini-daemon IPC socket");
+                was_connected = false;
+                notify(evt_tx, ctx, ClientEvent::Disconnected);
             }
-            Err(_) => {
-                if was_connected {
-                    was_connected = false;
-                    notify(evt_tx, ctx, ClientEvent::Disconnected);
-                }
-                // Drop stale queued commands while offline so they don't replay unexpectedly later.
-                while cmd_rx.try_recv().is_ok() {}
+        } else {
+            if was_connected {
+                was_connected = false;
+                notify(evt_tx, ctx, ClientEvent::Disconnected);
             }
+            // Drop stale queued commands while offline so they don't replay unexpectedly later.
+            while cmd_rx.try_recv().is_ok() {}
         }
 
         // Wait up to RECONNECT_INTERVAL while checking shutdown frequently.

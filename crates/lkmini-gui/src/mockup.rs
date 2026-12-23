@@ -389,6 +389,7 @@ fn draw_rgb_pad(
     let primary_up = ui.input(|i| i.pointer.primary_released());
     let secondary_down = resp.hovered() && ui.input(|i| i.pointer.secondary_pressed());
     let secondary_up = ui.input(|i| i.pointer.secondary_released());
+    let any_pointer_down = ui.input(|i| i.pointer.any_down());
 
     if resp.clicked() && !shift_mod {
         state.selected = SelectedControl::Pad(pad);
@@ -402,7 +403,9 @@ fn draw_rgb_pad(
                 index: pad,
                 pressed: true,
             });
-        } else if state.simulated_pad_down == Some(pad) && (secondary_up || primary_up) {
+        } else if state.simulated_pad_down == Some(pad)
+            && (!any_pointer_down || secondary_up || primary_up)
+        {
             state.simulated_pad_down = None;
             client.send(GuiToDaemon::SimulatePad {
                 index: pad,

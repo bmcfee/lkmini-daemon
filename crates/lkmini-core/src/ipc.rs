@@ -142,9 +142,7 @@ pub fn default_socket_path() -> PathBuf {
             return PathBuf::from(dir).join("lkmini-daemon.sock");
         }
     }
-    let uid = std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(0);
+    let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
     PathBuf::from(format!("/tmp/lkmini-daemon-{uid}.sock"))
 }
 

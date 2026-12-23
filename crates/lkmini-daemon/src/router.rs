@@ -144,6 +144,7 @@ impl Router {
         Ok(router)
     }
 
+    #[must_use]
     pub fn with_ipc(mut self, ipc: Option<IpcBroadcaster>, config_path: Option<PathBuf>) -> Self {
         self.ipc = ipc;
         self.config_path = config_path;
@@ -240,7 +241,7 @@ impl Router {
         match event {
             Event::DeviceConnected { port_name } => {
                 self.connected = true;
-                self.device_port_name = port_name.clone();
+                self.device_port_name.clone_from(&port_name);
                 self.initialize_hardware(midi);
                 self.emit_ipc(&DaemonToGui::DeviceStatus {
                     connected: true,

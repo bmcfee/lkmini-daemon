@@ -217,7 +217,7 @@ impl LkminiGuiApp {
                 for name in &bank_names {
                     let selected = self.state.active_bank == *name;
                     if ui.selectable_label(selected, name).clicked() && !selected {
-                        self.state.active_bank = name.clone();
+                        self.state.active_bank.clone_from(name);
                         if self.state.daemon_connected {
                             self.client.send(GuiToDaemon::SelectBank(name.clone()));
                         } else {
@@ -270,13 +270,16 @@ impl LkminiGuiApp {
                 ui.separator();
 
                 ui.label(RichText::new("Pot Mode:").strong());
-                for mode in PotMode::ALL_DAW {
+                for mode in PotMode::ALL {
                     let selected = self.state.active_pot_mode == mode;
-                    if ui
-                        .selectable_label(selected, mode.display_label())
-                        .clicked()
-                        && !selected
-                    {
+                    let resp = ui.selectable_label(selected, mode.display_label());
+                    let clicked = resp.clicked();
+                    if mode == PotMode::Custom {
+                        resp.on_hover_text(
+                            "Custom: hardware sends MIDI CCs directly on Port 1 (for synth MIDI Learn)",
+                        );
+                    }
+                    if clicked && !selected {
                         self.state.active_pot_mode = mode;
                         if self.state.daemon_connected {
                             self.client.send(GuiToDaemon::SelectPotMode(mode));
