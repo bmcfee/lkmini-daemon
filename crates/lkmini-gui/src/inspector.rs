@@ -1111,11 +1111,13 @@ pub fn show_settings_dialog(ctx: &egui::Context, state: &mut GuiState) {
 
             ui.separator();
             ui.heading("Hardware MIDI Port 2");
-            let mut match_joined = state.draft_config.midi.hardware_port_match.join(", ");
+            let match_buf = state
+                .port_match_buf
+                .get_or_insert_with(|| state.draft_config.midi.hardware_port_match.join(", "));
             ui.horizontal(|ui| {
                 ui.label("Match terms (comma-sep):");
-                if ui.text_edit_singleline(&mut match_joined).changed() {
-                    state.draft_config.midi.hardware_port_match = match_joined
+                if ui.text_edit_singleline(match_buf).changed() {
+                    state.draft_config.midi.hardware_port_match = match_buf
                         .split(',')
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
@@ -1184,6 +1186,9 @@ pub fn show_settings_dialog(ctx: &egui::Context, state: &mut GuiState) {
                 .weak(),
             );
         });
+    if !open {
+        state.port_match_buf = None;
+    }
     state.show_settings = open;
 }
 
@@ -1396,6 +1401,10 @@ fn edit_osc_args_list(ui: &mut egui::Ui, label: &str, args: &mut Vec<OscArgValue
         }
         if ui.small_button("+ Int").clicked() {
             args.push(OscArgValue::Int(1));
+            changed = true;
+        }
+        if ui.small_button("+ Bool").clicked() {
+            args.push(OscArgValue::Bool(true));
             changed = true;
         }
         if ui.small_button("+ String").clicked() {

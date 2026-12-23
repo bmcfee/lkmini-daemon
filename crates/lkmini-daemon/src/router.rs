@@ -789,6 +789,8 @@ impl Router {
         osc: &mut dyn OscSink,
     ) {
         let Some(pb_idx) = self.active_pot_bank_idx else {
+            self.takeover.record_physical_hw(pot, value);
+            self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
             return;
         };
         let profile_idx = self.active_profile_idx;
@@ -797,6 +799,8 @@ impl Router {
         let mode = pot_bank.takeover.unwrap_or(self.config.takeover.mode);
 
         let Some(entry) = pot_bank.pots.iter().find(|p| p.pot == pot) else {
+            self.takeover.record_physical_hw(pot, value);
+            self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
             return;
         };
 
@@ -2144,5 +2148,68 @@ color_active = 21
             )
             .is_continue());
         assert!(midi.virt.is_empty());
+    }
+
+    #[test]
+    fn unmapped_pot_mode_tracks_physical_hw_for_soft_takeover() {
+        let cfg = test_config();
+        let mut router = Router::new(cfg, "studio").unwrap();
+        let mut midi = MockMidi::default();
+        let mut osc = MockOsc::default();
+
+        // Switch to Volume (mapped to Ch1 CC 7) and set pot 0 to 20
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 0x09, 0x01]),
+                &mut midi,
+                &mut osc
+            )
+            .is_continue());
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xBF, 21, 20]), &mut midi, &mut osc)
+            .is_continue());
+        assert_eq!(midi.virt, vec![vec![0xB0, 7, 20]]);
+        midi.virt.clear();
+
+        // Switch to SendB (unmapped in test_config) and move physical pot 0 up to 100
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 0x09, 0x05]),
+                &mut midi,
+                &mut osc
+            )
+            .is_continue());
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 21, 100]),
+                &mut midi,
+                &mut osc
+            )
+            .is_continue());
+        assert!(midi.virt.is_empty());
+
+        // Switch back to Volume: pot 0 target is 20, physical position must be known as 100
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 0x09, 0x01]),
+                &mut midi,
+                &mut osc
+            )
+            .is_continue());
+        // Nudging 100 -> 102 must NOT jump or falsely cross 20
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 21, 102]),
+                &mut midi,
+                &mut osc
+            )
+            .is_continue());
+        assert!(midi.virt.is_empty());
+
+        // Turning down past 20 catches smoothly
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xBF, 21, 18]), &mut midi, &mut osc)
+            .is_continue());
+        assert_eq!(midi.virt, vec![vec![0xB0, 7, 18]]);
     }
 }

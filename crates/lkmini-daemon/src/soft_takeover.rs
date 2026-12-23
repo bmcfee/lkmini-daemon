@@ -249,6 +249,14 @@ impl<K: Eq + Hash> SoftTakeoverEngine<K> {
         self.states.get(&(bank.clone(), pot))
     }
 
+    /// Record the physical position (`0..=127`) of a hardware pot (`0..8`) without processing
+    /// a bank binding (used when a pot is moved while unmapped so bank switches stay accurate).
+    pub fn record_physical_hw(&mut self, pot: u8, hw_value: u8) {
+        if let Some(slot) = self.physical_hw.get_mut(usize::from(pot)) {
+            *slot = Some(hw_value.min(127));
+        }
+    }
+
     /// Last known physical value (`0..=127`) of a hardware pot (`0..8`).
     pub fn physical_hw(&self, pot: u8) -> Option<u8> {
         self.physical_hw.get(usize::from(pot)).copied().flatten()

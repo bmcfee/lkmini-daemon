@@ -42,6 +42,7 @@ pub struct GuiState {
     pub palette_picker_open: Option<PalettePickerSlot>,
     pub simulated_pad_down: Option<u8>,
     pub rename_bank_buf: Option<String>,
+    pub port_match_buf: Option<String>,
 }
 
 /// Identifies which color field's 16x8 RGB swatch popup is currently open.
@@ -122,6 +123,7 @@ impl GuiState {
             palette_picker_open: None,
             simulated_pad_down: None,
             rename_bank_buf: None,
+            port_match_buf: None,
         };
         state.refresh_offline_leds();
         state
@@ -140,6 +142,7 @@ impl GuiState {
     /// Revert unsaved draft edits back to `committed_config`.
     pub fn revert(&mut self) {
         self.draft_config = self.committed_config.clone();
+        self.port_match_buf = None;
         self.ensure_valid_selection();
         if !self.daemon_connected {
             self.refresh_offline_leds();
@@ -319,6 +322,7 @@ impl GuiState {
                 self.committed_config = (*config).clone();
                 if !was_dirty {
                     self.draft_config = *config;
+                    self.port_match_buf = None;
                     self.active_profile = active_profile;
                     self.active_bank = active_bank;
                 }
