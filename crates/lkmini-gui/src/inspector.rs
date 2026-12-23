@@ -3,7 +3,6 @@ use lkmini_core::config::{
     ButtonAction, ButtonEntry, Color, OscArgValue, PadAction, PadEntry, PotAction, PotBankConfig,
     PotEntry, TakeoverMode, TriggerMode, VelocityMode,
 };
-use lkmini_core::ipc::GuiToDaemon;
 use lkmini_core::palette::palette_rgb;
 use lkmini_core::presets::{presets_for, OscPresetGroup, OscPresetKind};
 use lkmini_core::protocol::{midi_note_name, ControlButton, LedMode, LedTarget, MAX_CHORD_NOTES};
@@ -1188,6 +1187,15 @@ pub fn show_settings_dialog(ctx: &egui::Context, state: &mut GuiState) {
                         }
                     }
                 });
+            ui.separator();
+            ui.label(
+                egui::RichText::new(
+                    "Note: OSC target address updates live on Apply; changing OSC listen address \
+                     or MIDI port match requires restarting lkmini-daemon.",
+                )
+                .small()
+                .weak(),
+            );
         });
     state.show_settings = open;
 }
@@ -1416,11 +1424,7 @@ fn edit_palette_color_row(
                 .clicked()
         {
             if is_open {
-                state.palette_picker_open = None;
-                if state.preview_active && state.daemon_connected {
-                    client.send(GuiToDaemon::ClearLedPreview);
-                    state.preview_active = false;
-                }
+                state.close_palette_picker(client);
             } else {
                 state.palette_picker_open = Some(slot);
             }
@@ -1463,22 +1467,13 @@ fn edit_palette_color_row(
                         egui::StrokeKind::Inside,
                     );
 
-                    if resp.hovered() && state.daemon_connected {
-                        client.send(GuiToDaemon::PreviewLed {
-                            target: preview_target,
-                            mode: preview_mode,
-                            color: idx,
-                        });
-                        state.preview_active = true;
+                    if resp.hovered() {
+                        state.preview_led_if_changed(client, preview_target, preview_mode, idx);
                     }
                     if resp.clicked() {
                         *color_idx = idx;
                         changed = true;
-                        state.palette_picker_open = None;
-                        if state.daemon_connected {
-                            client.send(GuiToDaemon::ClearLedPreview);
-                            state.preview_active = false;
-                        }
+                        state.close_palette_picker(client);
                     }
                     resp.on_hover_text(format!("Palette #{idx} RGB({pr}, {pg}, {pb})"));
                 }

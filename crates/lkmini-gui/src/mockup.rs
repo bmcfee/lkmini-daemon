@@ -53,7 +53,7 @@ pub fn show_hardware_mockup(ui: &mut egui::Ui, state: &mut GuiState, client: &Ip
 
     draw_left_strip(ui, &painter, left_rect, state);
     draw_center_pots_and_pads(ui, &painter, center_rect, state, client);
-    draw_right_cluster(ui, &painter, right_rect, state);
+    draw_right_cluster(ui, &painter, right_rect, state, client);
 }
 
 fn draw_left_strip(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, state: &mut GuiState) {
@@ -177,7 +177,7 @@ fn draw_center_pots_and_pads(
     for pot in 0..8u8 {
         let x = rect.min.x + f32::from(pot) * (col_w + col_gap);
         let cell = Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(col_w, knob_row_h));
-        draw_rotary_knob(ui, painter, cell, pot, state);
+        draw_rotary_knob(ui, painter, cell, pot, state, client);
     }
 
     // Center 2x8 RGB Pad Grid
@@ -212,11 +212,12 @@ fn draw_rotary_knob(
     cell: Rect,
     pot: u8,
     state: &mut GuiState,
+    client: &IpcClient,
 ) {
     let resp = ui.interact(cell, ui.id().with(("hw_pot", pot)), Sense::click());
     if resp.clicked() {
         state.selected = SelectedControl::Pot(pot);
-        state.palette_picker_open = None;
+        state.close_palette_picker(client);
     }
 
     let selected = state.selected == SelectedControl::Pot(pot);
@@ -384,35 +385,30 @@ fn draw_rgb_pad(
     let resp = ui.interact(rect, ui.id().with(("hw_pad", pad)), Sense::click_and_drag());
 
     let shift_mod = ui.input(|i| i.modifiers.shift);
+    let primary_down = resp.hovered() && ui.input(|i| i.pointer.primary_pressed());
+    let primary_up = ui.input(|i| i.pointer.primary_released());
     let secondary_down = resp.hovered() && ui.input(|i| i.pointer.secondary_pressed());
     let secondary_up = ui.input(|i| i.pointer.secondary_released());
 
-    if resp.clicked() {
-        if shift_mod && state.daemon_connected {
+    if resp.clicked() && !shift_mod {
+        state.selected = SelectedControl::Pad(pad);
+        state.close_palette_picker(client);
+    }
+
+    if state.daemon_connected {
+        if secondary_down || (shift_mod && primary_down) {
+            state.simulated_pad_down = Some(pad);
             client.send(GuiToDaemon::SimulatePad {
                 index: pad,
                 pressed: true,
             });
+        } else if state.simulated_pad_down == Some(pad) && (secondary_up || primary_up) {
+            state.simulated_pad_down = None;
             client.send(GuiToDaemon::SimulatePad {
                 index: pad,
                 pressed: false,
             });
-        } else {
-            state.selected = SelectedControl::Pad(pad);
-            state.palette_picker_open = None;
         }
-    }
-
-    if secondary_down && state.daemon_connected {
-        client.send(GuiToDaemon::SimulatePad {
-            index: pad,
-            pressed: true,
-        });
-    } else if secondary_up && state.pad_pressed[usize::from(pad)] && state.daemon_connected {
-        client.send(GuiToDaemon::SimulatePad {
-            index: pad,
-            pressed: false,
-        });
     }
 
     let (led_mode, color_idx) = state.display_pad_led(pad);
@@ -523,6 +519,7 @@ fn draw_right_cluster(
     painter: &egui::Painter,
     rect: Rect,
     state: &mut GuiState,
+    client: &IpcClient,
 ) {
     let shift = state.effective_shift();
     let row_gap = 7.0;
@@ -543,6 +540,7 @@ fn draw_right_cluster(
         ControlButton::TrackLeft,
         if shift { "Track <" } else { "Arp / <" },
         state,
+        client,
     );
     draw_control_button(
         ui,
@@ -551,6 +549,7 @@ fn draw_right_cluster(
         ControlButton::TrackRight,
         if shift { "Track >" } else { "Chord / >" },
         state,
+        client,
     );
 
     // Row 1: Scene Launch (> / Shift: Up)
@@ -569,6 +568,7 @@ fn draw_right_cluster(
         scene_btn,
         if shift { "Scene Up" } else { "Scene >" },
         state,
+        client,
     );
 
     // Row 2: Stop/Solo/Mute (Shift: Down)
@@ -590,6 +590,7 @@ fn draw_right_cluster(
             "Stop/Solo/Mute"
         },
         state,
+        client,
     );
 
     // Row 3: Play | Record (Shift: Capture MIDI)
@@ -599,7 +600,15 @@ fn draw_right_cluster(
         Pos2::new(rect.min.x + half_w + 6.0, r3_y),
         Vec2::new(half_w, btn_h),
     );
-    draw_control_button(ui, painter, play_rect, ControlButton::Play, "Play", state);
+    draw_control_button(
+        ui,
+        painter,
+        play_rect,
+        ControlButton::Play,
+        "Play",
+        state,
+        client,
+    );
     let rec_btn = if shift {
         ControlButton::CaptureMidi
     } else {
@@ -612,6 +621,7 @@ fn draw_right_cluster(
         rec_btn,
         if shift { "Capture" } else { "Rec" },
         state,
+        client,
     );
 }
 
@@ -622,11 +632,12 @@ fn draw_control_button(
     button: ControlButton,
     default_caption: &str,
     state: &mut GuiState,
+    client: &IpcClient,
 ) {
     let resp = ui.interact(rect, ui.id().with(("hw_btn", button)), Sense::click());
     if resp.clicked() {
         state.selected = SelectedControl::Button(button);
-        state.palette_picker_open = None;
+        state.close_palette_picker(client);
     }
 
     let selected = state.selected == SelectedControl::Button(button);

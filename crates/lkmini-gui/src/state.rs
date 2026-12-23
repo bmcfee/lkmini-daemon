@@ -1,12 +1,12 @@
 use lkmini_core::config::{ButtonAction, Config, PadAction, PotAction, ProfileConfig};
 use lkmini_core::error::Result;
-use lkmini_core::ipc::{atomic_write_config, DaemonToGui, PotTelemetry};
+use lkmini_core::ipc::{atomic_write_config, DaemonToGui, GuiToDaemon, PotTelemetry};
 use lkmini_core::protocol::{
     midi_note_name, ControlButton, LedMode, LedTarget, PotMode, PAD_COUNT, POT_COUNT,
 };
 use std::path::PathBuf;
 
-use crate::client::ClientEvent;
+use crate::client::{ClientEvent, IpcClient};
 
 /// Which control is currently focused in the Inspector panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,9 +38,10 @@ pub struct GuiState {
     pub show_settings: bool,
     pub status_banner: Option<(String, bool)>,
     pub preview_active: bool,
+    pub last_previewed: Option<(LedTarget, LedMode, u8)>,
     pub palette_picker_open: Option<PalettePickerSlot>,
+    pub simulated_pad_down: Option<u8>,
     pub rename_bank_buf: Option<String>,
-    pub new_profile_buf: Option<String>,
 }
 
 /// Identifies which color field's 16x8 RGB swatch popup is currently open.
@@ -118,9 +119,10 @@ impl GuiState {
             show_settings: false,
             status_banner: banner,
             preview_active: false,
+            last_previewed: None,
             palette_picker_open: None,
+            simulated_pad_down: None,
             rename_bank_buf: None,
-            new_profile_buf: None,
         };
         state.refresh_offline_leds();
         state
@@ -158,6 +160,92 @@ impl GuiState {
         Ok(())
     }
 
+    /// Send `PreviewLed` only when the hovered `(target, mode, color)` actually changes.
+    pub fn preview_led_if_changed(
+        &mut self,
+        client: &IpcClient,
+        target: LedTarget,
+        mode: LedMode,
+        color: u8,
+    ) {
+        if !self.daemon_connected {
+            return;
+        }
+        let next = (target, mode, color);
+        if self.last_previewed != Some(next) {
+            client.send(GuiToDaemon::PreviewLed {
+                target,
+                mode,
+                color,
+            });
+            self.last_previewed = Some(next);
+            self.preview_active = true;
+        }
+    }
+
+    /// Close any open RGB palette picker and restore hardware LEDs via `ClearLedPreview`.
+    pub fn close_palette_picker(&mut self, client: &IpcClient) {
+        self.palette_picker_open = None;
+        self.last_previewed = None;
+        if self.preview_active && self.daemon_connected {
+            client.send(GuiToDaemon::ClearLedPreview);
+        }
+        self.preview_active = false;
+    }
+
+    /// Delete the active bank (when > 1 bank exists) and clean up dangling `BankSelect` / `pot_banks`.
+    pub fn delete_active_bank(&mut self) {
+        let doomed = self.active_bank.clone();
+        if let Some(profile) = self.active_profile_mut() {
+            if profile.banks.len() <= 1 {
+                return;
+            }
+            profile.banks.retain(|b| b.name != doomed);
+            if profile.default_bank.as_deref() == Some(doomed.as_str()) {
+                profile.default_bank = profile.banks.first().map(|b| b.name.clone());
+            }
+            // Drop pot banks explicitly scoped to the deleted bank so they don't shadow general banks.
+            profile
+                .pot_banks
+                .retain(|pb| pb.pad_bank.as_deref() != Some(doomed.as_str()));
+            // Remove dangling BankSelect pad & button actions targeting the deleted bank.
+            for bank in &mut profile.banks {
+                bank.pads.retain(|p| {
+                    !matches!(&p.action, PadAction::BankSelect { target_bank, .. } if target_bank == &doomed)
+                });
+            }
+            profile.buttons.retain(|_, entry| {
+                !matches!(&entry.action, ButtonAction::BankSelect { target_bank } if target_bank == &doomed)
+            });
+        }
+        self.ensure_valid_selection();
+        self.refresh_offline_leds();
+    }
+
+    /// Delete the active profile (when > 1 profile exists) and clean up dangling `ProfileSelect` refs.
+    pub fn delete_active_profile(&mut self) {
+        if self.draft_config.profiles.len() <= 1 {
+            return;
+        }
+        let doomed = self.active_profile.clone();
+        self.draft_config.profiles.remove(&doomed);
+        if self.draft_config.default_profile.as_deref() == Some(doomed.as_str()) {
+            self.draft_config.default_profile = self.draft_config.profiles.keys().next().cloned();
+        }
+        for profile in self.draft_config.profiles.values_mut() {
+            for bank in &mut profile.banks {
+                bank.pads.retain(|p| {
+                    !matches!(&p.action, PadAction::ProfileSelect { target_profile, .. } if target_profile == &doomed)
+                });
+            }
+            profile.buttons.retain(|_, entry| {
+                !matches!(&entry.action, ButtonAction::ProfileSelect { target_profile } if target_profile == &doomed)
+            });
+        }
+        self.ensure_valid_selection();
+        self.refresh_offline_leds();
+    }
+
     /// Apply a `ClientEvent` received from the background IPC thread.
     pub fn apply_client_event(&mut self, event: ClientEvent) {
         match event {
@@ -172,6 +260,8 @@ impl GuiState {
                 self.shift_held = false;
                 self.pad_pressed = [false; PAD_COUNT];
                 self.preview_active = false;
+                self.last_previewed = None;
+                self.simulated_pad_down = None;
                 self.refresh_offline_leds();
                 self.status_banner = Some(("Daemon offline — editing locally".to_string(), false));
             }
@@ -200,9 +290,9 @@ impl GuiState {
                 self.committed_config = (*config).clone();
                 if !was_dirty {
                     self.draft_config = *config;
+                    self.active_profile = active_profile;
+                    self.active_bank = active_bank;
                 }
-                self.active_profile = active_profile;
-                self.active_bank = active_bank;
                 self.active_pot_mode = active_pot_mode;
                 self.shift_held = shift_held;
                 self.pad_leds = pad_leds;
@@ -231,6 +321,19 @@ impl GuiState {
                 }
                 if pressed && self.follow_hardware {
                     self.selected = SelectedControl::Pad(index);
+                }
+            }
+            DaemonToGui::ButtonActivity { button, pressed } => {
+                if pressed && self.follow_hardware && button != ControlButton::Shift {
+                    self.selected = SelectedControl::Button(button);
+                    if matches!(
+                        button,
+                        ControlButton::ShiftSceneUp
+                            | ControlButton::ShiftSceneDown
+                            | ControlButton::CaptureMidi
+                    ) {
+                        self.shift_inspect = true;
+                    }
                 }
             }
             DaemonToGui::PotUpdate(telemetry) => {
@@ -543,5 +646,64 @@ mod tests {
             let fg = contrasting_text_rgb(bg);
             assert!(fg == (16, 18, 22) || fg == (244, 246, 250));
         }
+    }
+
+    #[test]
+    fn follow_hardware_selects_buttons_and_delete_cleans_dangling_refs() {
+        let dir = std::env::temp_dir().join(format!("lkmini-gui-del-{}", std::process::id()));
+        let mut st = GuiState::new_offline(dir.join("missing.toml"), false);
+
+        // ButtonActivity follows hardware selection
+        st.apply_daemon_message(DaemonToGui::ButtonActivity {
+            button: ControlButton::Play,
+            pressed: true,
+        });
+        assert_eq!(st.selected, SelectedControl::Button(ControlButton::Play));
+
+        // Add second bank and a BankSelect pad referencing it, plus a bank-scoped pot bank
+        let profile = st.active_profile_mut().unwrap();
+        profile.banks.push(lkmini_core::config::PadBankConfig {
+            name: "bank_2".to_string(),
+            pads: Vec::new(),
+        });
+        profile.banks[0].pads.push(PadEntry {
+            pad: 7,
+            label: None,
+            action: PadAction::BankSelect {
+                target_bank: "bank_2".to_string(),
+                color_idle: Color(47),
+                color_active: Color(45),
+            },
+        });
+        profile.pot_banks.push(lkmini_core::config::PotBankConfig {
+            pot_mode: Some(PotMode::Device),
+            pad_bank: Some("bank_2".to_string()),
+            takeover: None,
+            pots: Vec::new(),
+        });
+
+        // FullState while dirty must preserve unsaved active_bank
+        st.active_bank = "bank_2".to_string();
+        assert!(st.is_dirty());
+        st.apply_daemon_message(DaemonToGui::FullState {
+            device_connected: true,
+            port_name: None,
+            config: Box::new(Config::minimal_default()),
+            active_profile: "default".to_string(),
+            active_bank: "bank_1".to_string(),
+            active_pot_mode: PotMode::Device,
+            shift_held: false,
+            pad_leds: [(LedMode::Solid, 0); PAD_COUNT],
+            pad_pressed: [false; PAD_COUNT],
+            pots: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
+        });
+        assert_eq!(st.active_bank, "bank_2");
+
+        // Deleting bank_2 removes dangling BankSelect & scoped pot bank so config validates cleanly
+        st.delete_active_bank();
+        assert_eq!(st.active_bank, "bank_1");
+        assert!(st.draft_config.validate().is_ok());
+        assert!(st.active_profile_ref().unwrap().pot_banks.is_empty());
+        assert!(st.active_profile_ref().unwrap().banks[0].pads.is_empty());
     }
 }

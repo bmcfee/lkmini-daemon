@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::error::{DaemonError, Result};
-use crate::protocol::{LedMode, LedTarget, PotMode, PAD_COUNT, POT_COUNT};
+use crate::protocol::{ControlButton, LedMode, LedTarget, PotMode, PAD_COUNT, POT_COUNT};
 
 /// Current NDJSON IPC wire protocol version.
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -75,6 +75,10 @@ pub enum DaemonToGui {
         pressed: bool,
         velocity: u8,
     },
+    ButtonActivity {
+        button: ControlButton,
+        pressed: bool,
+    },
     PotUpdate(PotTelemetry),
     LedUpdate {
         target: LedTarget,
@@ -98,7 +102,10 @@ impl DaemonToGui {
     pub const fn is_droppable_telemetry(&self) -> bool {
         matches!(
             self,
-            Self::PadActivity { .. } | Self::PotUpdate(_) | Self::LedUpdate { .. }
+            Self::PadActivity { .. }
+                | Self::ButtonActivity { .. }
+                | Self::PotUpdate(_)
+                | Self::LedUpdate { .. }
         )
     }
 }
@@ -274,6 +281,10 @@ mod tests {
                 index: 5,
                 pressed: true,
                 velocity: 110,
+            },
+            DaemonToGui::ButtonActivity {
+                button: ControlButton::Play,
+                pressed: true,
             },
             DaemonToGui::PotUpdate(PotTelemetry {
                 index: 2,

@@ -39,6 +39,9 @@ impl LkminiGuiApp {
     fn sync_hud_viewport(&mut self, ctx: &egui::Context) {
         if self.state.hud_mode != self.last_hud_mode {
             self.last_hud_mode = self.state.hud_mode;
+            if self.state.hud_mode {
+                self.state.close_palette_picker(&self.client);
+            }
             let size = if self.state.hud_mode {
                 Vec2::from(HUD_WINDOW_SIZE)
             } else {
@@ -158,14 +161,7 @@ impl LkminiGuiApp {
                         .on_hover_text("Delete Active Profile")
                         .clicked()
                 {
-                    let doomed = self.state.active_profile.clone();
-                    self.state.draft_config.profiles.remove(&doomed);
-                    if self.state.draft_config.default_profile.as_deref() == Some(doomed.as_str()) {
-                        self.state.draft_config.default_profile =
-                            self.state.draft_config.profiles.keys().next().cloned();
-                    }
-                    self.state.ensure_valid_selection();
-                    self.state.refresh_offline_leds();
+                    self.state.delete_active_profile();
                 }
 
                 ui.separator();
@@ -268,20 +264,7 @@ impl LkminiGuiApp {
                         .on_hover_text("Delete Active Bank")
                         .clicked()
                 {
-                    let doomed = self.state.active_bank.clone();
-                    if let Some(profile) = self.state.active_profile_mut() {
-                        profile.banks.retain(|b| b.name != doomed);
-                        if profile.default_bank.as_deref() == Some(doomed.as_str()) {
-                            profile.default_bank = profile.banks.first().map(|b| b.name.clone());
-                        }
-                        for pb in &mut profile.pot_banks {
-                            if pb.pad_bank.as_deref() == Some(doomed.as_str()) {
-                                pb.pad_bank = None;
-                            }
-                        }
-                    }
-                    self.state.ensure_valid_selection();
-                    self.state.refresh_offline_leds();
+                    self.state.delete_active_bank();
                 }
 
                 ui.separator();

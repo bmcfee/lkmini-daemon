@@ -2,6 +2,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError};
 use lkmini_core::error::{DaemonError, Result};
 use lkmini_core::ipc::{encode_ndjson_line, read_ndjson_line, DaemonToGui, GuiToDaemon};
 use std::io::{BufReader, ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -179,6 +180,8 @@ pub fn start_ipc_server(
             socket_path.display()
         ))
     })?;
+    // Restrict socket to owner-only (0600), especially important when falling back to /tmp.
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     info!(path = %socket_path.display(), "IPC Unix socket server listening");
 

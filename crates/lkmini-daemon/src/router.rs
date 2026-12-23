@@ -13,6 +13,7 @@ use lkmini_core::protocol::{
 };
 use rosc::{OscMessage, OscType};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use tracing::{debug, info, trace, warn};
@@ -295,7 +296,7 @@ impl Router {
                 }
             }
             GuiToDaemon::ApplyConfig { config, persist } => {
-                let res = self.apply_config(*config, persist, midi);
+                let res = self.apply_config(*config, persist, midi, osc);
                 match res {
                     Ok(()) => {
                         if let Some(ref ipc) = self.ipc {
@@ -379,12 +380,18 @@ impl Router {
         new_config: Config,
         persist: bool,
         midi: &mut dyn MidiSink,
+        osc: &mut dyn OscSink,
     ) -> Result<()> {
         new_config.validate()?;
         if persist {
             if let Some(ref path) = self.config_path {
                 atomic_write_config(path, &new_config)?;
                 info!(path = %path.display(), "persisted updated configuration atomically");
+            }
+        }
+        if new_config.osc.enabled {
+            if let Ok(target) = new_config.osc.target_addr.parse::<SocketAddr>() {
+                osc.set_target(target);
             }
         }
 
@@ -858,6 +865,8 @@ impl Router {
             }
             return;
         }
+
+        self.emit_ipc(&DaemonToGui::ButtonActivity { button, pressed });
 
         let profile_idx = self.active_profile_idx;
         let Some(action) = self

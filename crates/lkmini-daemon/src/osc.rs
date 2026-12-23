@@ -15,6 +15,9 @@ use crate::router::Event;
 /// Trait abstraction for outbound OSC messages so the router can be unit-tested without UDP sockets.
 pub trait OscSink {
     fn send_osc(&mut self, msg: OscMessage) -> Result<()>;
+
+    /// Optionally update the remote OSC target address at runtime (e.g., on config hot-reload).
+    fn set_target(&mut self, _target: SocketAddr) {}
 }
 
 /// No-op OSC sink used when OSC is disabled in configuration.
@@ -51,6 +54,10 @@ impl OscSink for UdpOscSender {
                 source,
             })?;
         Ok(())
+    }
+
+    fn set_target(&mut self, target: SocketAddr) {
+        self.target = target;
     }
 }
 

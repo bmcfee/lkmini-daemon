@@ -7,6 +7,7 @@ use lkmini_daemon::osc::OscSink;
 use lkmini_daemon::router::{Event, Router};
 use rosc::OscMessage;
 use std::io::{BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,6 +105,13 @@ fn ipc_full_state_select_bank_apply_config_and_stale_socket_cleanup() {
     let (broadcaster, server_guard) =
         start_ipc_server(sock_path.clone(), event_tx.clone(), Arc::clone(&shutdown))
             .expect("IPC server should clean up stale socket and bind");
+
+    let mode = std::fs::metadata(&sock_path)
+        .expect("socket metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "IPC socket must be owner-only (0600)");
 
     let mut router = Router::new(test_config(), "main")
         .expect("router")
