@@ -7,10 +7,16 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::error::{DaemonError, Result};
+use crate::ipc::atomic_write_config;
 use crate::protocol::{
     named_palette_color, ButtonAddress, ButtonMap, ControlButton, LedMode, PotMode,
     MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
 };
+
+/// Bundled REAPER (`Default.ReaperOSC`) starter configuration.
+pub const REAPER_STARTER_TOML: &str = include_str!("../../../examples/reaper.toml");
+/// Bundled Renoise (`GlobalOscActions.lua`) starter configuration.
+pub const RENOISE_STARTER_TOML: &str = include_str!("../../../examples/renoise.toml");
 
 /// Configurable soft-takeover strategy for rotary pots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -157,6 +163,40 @@ impl Config {
             default_profile: Some("default".to_string()),
             profiles,
         }
+    }
+
+    /// Load the bundled REAPER starter configuration.
+    pub fn reaper_starter() -> Result<Self> {
+        Self::parse_str(REAPER_STARTER_TOML, Path::new("examples/reaper.toml"))
+    }
+
+    /// Load the bundled Renoise starter configuration.
+    pub fn renoise_starter() -> Result<Self> {
+        Self::parse_str(RENOISE_STARTER_TOML, Path::new("examples/renoise.toml"))
+    }
+
+    /// Build the default combined starter configuration containing both `reaper` and `renoise`
+    /// profiles so first-time users can switch DAWs without copying files manually.
+    pub fn combined_starter() -> Result<Self> {
+        let mut cfg = Self::reaper_starter()?;
+        let renoise = Self::renoise_starter()?;
+        for (name, profile) in renoise.profiles {
+            cfg.profiles.entry(name).or_insert(profile);
+        }
+        cfg.default_profile = Some("reaper".to_string());
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Load `path` if it exists, or atomically create a combined starter config at `path`
+    /// on first run. Returns `(config, created)`.
+    pub fn load_or_init_default(path: &Path) -> Result<(Self, bool)> {
+        if path.exists() {
+            return Ok((Self::load(path)?, false));
+        }
+        let cfg = Self::combined_starter()?;
+        atomic_write_config(path, &cfg)?;
+        Ok((cfg, true))
     }
 
     /// Load and validate a configuration file from disk.
@@ -1083,6 +1123,31 @@ mod tests {
         let path = workspace_root().join("examples/renoise.toml");
         let cfg = Config::load(&path).expect("examples/renoise.toml must parse and validate");
         assert!(cfg.profiles.contains_key("renoise"));
+    }
+
+    #[test]
+    fn combined_starter_and_first_run_init() {
+        let combined = Config::combined_starter().expect("combined starter must validate");
+        assert!(combined.profiles.contains_key("reaper"));
+        assert!(combined.profiles.contains_key("renoise"));
+        assert_eq!(combined.default_profile.as_deref(), Some("reaper"));
+
+        let dir = std::env::temp_dir().join(format!("lkmini-init-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+
+        let (created_cfg, created) =
+            Config::load_or_init_default(&cfg_path).expect("first-run init");
+        assert!(created);
+        assert!(cfg_path.exists());
+        assert_eq!(created_cfg, combined);
+
+        let (reloaded_cfg, created_again) =
+            Config::load_or_init_default(&cfg_path).expect("second load");
+        assert!(!created_again);
+        assert_eq!(reloaded_cfg, combined);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

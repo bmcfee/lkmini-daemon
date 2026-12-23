@@ -1,5 +1,5 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
-use lkmini_core::config::{PadBankConfig, ProfileConfig};
+use lkmini_core::config::{Config, PadBankConfig, ProfileConfig};
 use lkmini_core::ipc::GuiToDaemon;
 use lkmini_core::protocol::PotMode;
 use std::collections::BTreeMap;
@@ -49,6 +49,18 @@ impl LkminiGuiApp {
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
+    }
+
+    fn load_template_into_draft(&mut self, cfg: Config, label: &str) {
+        self.state.close_palette_picker(&self.client);
+        self.state.draft_config = cfg;
+        self.state.port_match_buf = None;
+        self.state.ensure_valid_selection();
+        self.state.refresh_offline_leds();
+        self.state.status_banner = Some((
+            format!("Loaded {label} starter template — click Apply or Save to activate"),
+            false,
+        ));
     }
 
     fn apply_or_save(&mut self, persist: bool) {
@@ -173,6 +185,27 @@ impl LkminiGuiApp {
                 if ui.button("Settings").clicked() {
                     self.state.show_settings = true;
                 }
+
+                ui.menu_button("Templates", |ui| {
+                    if ui.button("REAPER + Renoise (Combined)").clicked() {
+                        if let Ok(cfg) = Config::combined_starter() {
+                            self.load_template_into_draft(cfg, "REAPER + Renoise");
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("REAPER Starter").clicked() {
+                        if let Ok(cfg) = Config::reaper_starter() {
+                            self.load_template_into_draft(cfg, "REAPER");
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Renoise Starter").clicked() {
+                        if let Ok(cfg) = Config::renoise_starter() {
+                            self.load_template_into_draft(cfg, "Renoise");
+                        }
+                        ui.close_menu();
+                    }
+                });
 
                 ui.separator();
 

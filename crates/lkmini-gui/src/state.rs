@@ -55,25 +55,32 @@ pub enum PalettePickerSlot {
 }
 
 impl GuiState {
-    /// Initialize state in Offline Mode by loading `config_path` (or falling back to a minimal valid config).
+    /// Initialize state in Offline Mode by loading `config_path` (or loading the bundled starter config).
     pub fn new_offline(config_path: PathBuf, hud_mode: bool) -> Self {
         let (config, banner) = if config_path.exists() {
             match Config::load(&config_path) {
-                Ok(cfg) => (cfg, None),
-                Err(err) => (
-                    Config::minimal_default(),
+                Ok(cfg) => (
+                    cfg,
                     Some((
-                        format!("Failed to load config ({err}); using minimal default"),
+                        "Daemon offline — start with: systemctl --user enable --now lkmini-daemon"
+                            .to_string(),
+                        false,
+                    )),
+                ),
+                Err(err) => (
+                    Config::combined_starter().unwrap_or_else(|_| Config::minimal_default()),
+                    Some((
+                        format!("Failed to load config ({err}); loaded starter template"),
                         true,
                     )),
                 ),
             }
         } else {
             (
-                Config::minimal_default(),
+                Config::combined_starter().unwrap_or_else(|_| Config::minimal_default()),
                 Some((
                     format!(
-                        "Offline mode: {} not found yet (Save will create it)",
+                        "Loaded starter template — click Save to create {} (or start lkmini-daemon)",
                         config_path.display()
                     ),
                     false,
@@ -625,6 +632,13 @@ mod tests {
             .unwrap()
             .banks[0]
             .pads
+            .retain(|e| e.pad != 0);
+        st.draft_config
+            .profiles
+            .get_mut(&st.active_profile)
+            .unwrap()
+            .banks[0]
+            .pads
             .push(PadEntry {
                 pad: 0,
                 label: Some("Kick".to_string()),
@@ -694,10 +708,17 @@ mod tests {
 
         // Add second bank and a BankSelect pad referencing it, plus a bank-scoped pot bank
         let profile = st.active_profile_mut().unwrap();
+        profile.banks.clear();
+        profile.pot_banks.clear();
+        profile.banks.push(lkmini_core::config::PadBankConfig {
+            name: "bank_1".to_string(),
+            pads: Vec::new(),
+        });
         profile.banks.push(lkmini_core::config::PadBankConfig {
             name: "bank_2".to_string(),
             pads: Vec::new(),
         });
+        profile.default_bank = Some("bank_1".to_string());
         profile.banks[0].pads.push(PadEntry {
             pad: 7,
             label: None,
@@ -745,6 +766,8 @@ mod tests {
         let mut st = GuiState::new_offline(dir.join("missing.toml"), false);
 
         // Seed a shared Device pot bank
+        let profile = st.active_profile_mut().unwrap();
+        profile.pot_banks.clear();
         let shared_idx = st
             .ensure_pot_bank_exact(Some(PotMode::Device), None, None)
             .unwrap();

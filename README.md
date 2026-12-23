@@ -1,13 +1,13 @@
 # lkmini-daemon
 
-A standalone Linux MIDI/OSC daemon written in Rust for the **Novation Launchkey Mini MK3**, designed for DAW-agnostic control of REAPER, Renoise, and other Linux audio software via ALSA virtual MIDI ports and bidirectional UDP OSC.
+A standalone Linux MIDI/OSC daemon and visual desktop editor written in Rust for the **Novation Launchkey Mini MK3**, designed for DAW-agnostic control of REAPER, Renoise, and other Linux audio software via ALSA virtual MIDI ports and bidirectional UDP OSC.
 
 ## Overview
 
 The Launchkey Mini MK3 exposes two USB MIDI ports on Linux:
 
-1. **Port 1 (`Launchkey Mini MK3 MIDI`)**: keyboard, pitch/mod touch strips, sustain pedal, and hardware arpeggiator. `lkmini-daemon` **never touches Port 1**, leaving it directly available to your DAW or synths with zero added latency.
-2. **Port 2 (`Launchkey Mini MK3 DAW`)**: DAW-mode pads, rotary pots, transport/navigation buttons, and RGB LED feedback. `lkmini-daemon` binds exclusively to Port 2, translates controls according to a declarative TOML configuration, and drives RGB pad/button LEDs from local state and DAW feedback.
+1. **Port 1 (`Launchkey Mini MK3 MIDI`)**: keyboard, pitch/mod touch strips, sustain pedal, hardware arpeggiator, and Custom-mode knobs. `lkmini-daemon` **never touches Port 1**, leaving it directly available to your DAW or synths with zero added latency.
+2. **Port 2 (`Launchkey Mini MK3 DAW`)**: DAW-mode pads, rotary pots, transport/navigation buttons, and RGB LED feedback. `lkmini-daemon` binds exclusively to Port 2, translates controls according to your TOML configuration, and drives RGB pad/button LEDs from local state and DAW feedback.
 
 ```mermaid
 flowchart LR
@@ -19,76 +19,109 @@ flowchart LR
     VIn --> Daemon
     Daemon <--> OSC["Bidirectional UDP OSC (Control + Feedback)"]
     OSC <--> DAW
+    Daemon <--> GUI["lkmini-gui (Unix Socket IPC)"]
 ```
 
 ### Features
 
+- **Zero-config first run**: On first start, `lkmini-daemon` automatically creates `~/.config/lkmini-daemon/config.toml` pre-populated with both **REAPER** and **Renoise** profiles.
+- **Interactive GUI & live HUD (`lkmini-gui`)**: Hardware mockup of the Launchkey Mini MK3 with live pad/knob/LED telemetry, click-to-edit assignments, 128-color RGB palette picker with live hardware preview, compact `--hud` mode, and offline editing when the daemon isn't running.
 - **Low-latency, predictable runtime**: Dedicated OS threads + `crossbeam-channel` with no async runtime; exits DAW mode cleanly (`[9F 0C 00]`) on `SIGINT`, `SIGTERM`, and connection drop.
 - **Persistent ALSA virtual ports**: Exposes `lkmini-daemon Out` (translated notes, chords, keyswitches, CCs) and `lkmini-daemon Clock/In` (forwards MIDI beat clock `0xF8`/`0xFA`/`0xFB`/`0xFC` to Port 2 for tempo-synced flashing LEDs and accepts optional MIDI LED/CC feedback).
 - **Hotplug recovery**: Automatically detects USB disconnect/reconnect, releases held notes on unplug, re-initializes DAW Session mode, and replays the cached LED state via `LedCache`.
-- **Declarative TOML profiles & unlimited banks**: Map pads to MIDI notes (passthrough or fixed velocity), chords, momentary/toggle CCs, momentary/toggle OSC messages, or bank/profile switches; map rotary pots per hardware pot mode (`device`, `volume`, `pan`, `send_a`, `send_b`) and/or active pad bank.
 - **Soft-takeover engine**: Per-pot, per-bank `pickup`, `pass_through`, and `scale` modes that decouple cleanly on bank switches and incoming DAW OSC updates.
-- **Built-in hardware diagnostics**: `--list-ports` and `--dump-daw` for verifying ALSA port names and firmware button CCs against physical hardware.
 
 ## Installation
 
-### Prerequisites
+### Option 1: Debian / Ubuntu `.deb` Package (Recommended)
 
-- Linux with ALSA development headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora, `alsa-lib` on Arch) and `pkg-config`.
-- Rust toolchain (2021 edition, `rustc` and `cargo`).
+Download the latest `.deb` for your architecture (`amd64` or `arm64`) from [GitHub Releases](https://github.com/bmcfee/lkmini-daemon/releases), then install and start the user service:
 
-On Debian/Ubuntu:
+```bash
+sudo apt install ./lkmini-daemon_*_amd64.deb
+systemctl --user enable --now lkmini-daemon
+```
+
+That's it:
+
+- Both `lkmini-daemon` and `lkmini-gui` are installed to `/usr/bin/`.
+- The systemd user service is installed to `/usr/lib/systemd/user/lkmini-daemon.service` and starts automatically on login.
+- A starter `~/.config/lkmini-daemon/config.toml` (with **REAPER** and **Renoise** profiles) is created automatically on first launch.
+- **Launchkey Mini MK3** (`lkmini-gui`) appears in your desktop application menu (right-click the launcher for **Launch Compact HUD**).
+
+### Option 2: Pre-built Linux Tarball
+
+Download `lkmini-daemon-<version>-<arch>.tar.gz` from [GitHub Releases](https://github.com/bmcfee/lkmini-daemon/releases), extract it, and copy `bin/lkmini-daemon` and `bin/lkmini-gui` onto your `$PATH` (e.g., `~/.local/bin/`).
+
+### Option 3: Build from Source
+
+Prerequisites: Linux with ALSA development headers (`libasound2-dev` and `pkg-config` on Debian/Ubuntu, `alsa-lib-devel` on Fedora, `alsa-lib` on Arch) and a Rust toolchain (2021 edition).
 
 ```bash
 sudo apt install libasound2-dev pkg-config
-```
-
-### Build and Install
-
-Clone the repository and install the headless daemon and/or desktop GUI to `~/.cargo/bin/`:
-
-```bash
 cargo install --path crates/lkmini-daemon
 cargo install --path crates/lkmini-gui
 ```
 
-Or build the entire workspace locally without installing:
+Or build the workspace locally without installing:
 
 ```bash
 cargo build --workspace --release
-# Binaries are at ./target/release/lkmini-daemon and ./target/release/lkmini-gui
+# Binaries: ./target/release/lkmini-daemon and ./target/release/lkmini-gui
 ```
 
-## Quick Start
+## Daily Use
 
-1. **Create a configuration file** from one of the included examples:
+Once the systemd user service is enabled (`systemctl --user enable --now lkmini-daemon`):
 
-```bash
-mkdir -p ~/.config/lkmini-daemon
-cp examples/reaper.toml ~/.config/lkmini-daemon/config.toml
-# Or for Renoise:
-# cp examples/renoise.toml ~/.config/lkmini-daemon/config.toml
-```
+1. **Plug in your Launchkey Mini MK3 anytime**: `lkmini-daemon` runs quietly in the background and automatically connects to Port 2, enters DAW Session mode, and paints your pad LEDs. Unplugging and replugging recovers automatically without restarting your DAW.
+2. **Switch profiles or edit mappings live**: Open **Launchkey Mini MK3** (`lkmini-gui`) from your application menu to switch between `reaper` and `renoise` profiles, edit pads/knobs/buttons, preview RGB pad colors live on the hardware, and click **Apply** (live test) or **Save** (persist to `config.toml`).
+3. **Use the Compact HUD while performing**: Launch `lkmini-gui --hud` (or toggle **HUD Mode** in the toolbar) for a compact live legend showing your active bank, pad labels/colors, and soft-takeover knob catch indicators.
+4. **MIDI Learn in synth plugins (e.g., Vital)**: Hold **`Shift` + press the `Custom` pot pad** on the hardware—or click **Custom** in the `lkmini-gui` Pot Mode bar—to send standard MIDI CCs directly on Port 1 into plugin MIDI Learn. Switch back to **Device**, **Volume**, or **Pan** for DAW OSC control.
 
-2. **Inspect available ALSA MIDI ports**:
+## DAW Setup
 
-```bash
-lkmini-daemon --list-ports
-```
+### REAPER (7.x)
 
-You should see both Launchkey ports listed (for example `Launchkey Mini MK3 MIDI Port` and `Launchkey Mini MK3 DAW Port`). By default, `lkmini-daemon` selects Port 2 by matching `"Launchkey Mini MK3"` + `"DAW"` (falling back to the second matching port if `"DAW"` is absent from the ALSA name).
+The bundled `reaper` profile ([examples/reaper.toml](examples/reaper.toml)) targets REAPER's built-in `Default.ReaperOSC` pattern with a 16-pad GM drum bank (`drums`), a C-minor chord and articulation keyswitch bank (`keys_keyswitches`), an OSC mixer bank (`mixer`), and pot banks for `device` (FX params), `volume`, `pan`, `send_a`, and `send_b`.
 
-3. **Run the daemon** (and optionally launch the visual editor / live HUD):
+Start `lkmini-daemon` **before** opening REAPER (or click **Reset all MIDI devices** in REAPER) so REAPER discovers the virtual ALSA ports.
 
-```bash
-lkmini-daemon
-# In another terminal (or offline without the daemon):
-lkmini-gui
-# Compact live HUD mode:
-lkmini-gui --hud
-```
+1. **OSC**: Open **Options -> Preferences -> Control/OSC/web -> Add**, set **Control surface mode** to **OSC (Open Sound Control)**:
+   - **Pattern config**: `Default`
+   - **Mode**: `Configure device IP+local port`
+   - Check **Receive on port**: `8000` (matches `osc.target_addr` in `config.toml`)
+   - Check **Send to port**: `9000` (matches `osc.listen_addr` in `config.toml`)
+   - **Device IP**: `127.0.0.1`
+   - Optional: Check **Allow binding messages to REAPER actions and FX learn** if you want to bind OSC controls via REAPER's **Param -> Learn**.
+2. **MIDI Inputs**: Open **Options -> Preferences -> Audio -> MIDI Inputs**:
+   - Right-click `Launchkey Mini MK3 MIDI` (Port 1) and enable input (for keyboard, pitch/mod, arp, and Custom-mode knobs).
+   - Right-click `lkmini-daemon Out` and enable input (for pad drums, chords, keyswitches, and daemon-emitted MIDI CCs). Also enable control messages if you map CCs to REAPER actions.
+   - Leave `Launchkey Mini MK3 DAW` (Port 2) **disabled** in REAPER so `lkmini-daemon` owns it exclusively.
+3. **MIDI Outputs** (optional, for tempo-synced flashing LEDs): Open **Options -> Preferences -> Audio -> MIDI Outputs**:
+   - Right-click `lkmini-daemon Clock/In` and enable output + **Send clock to this device**.
 
-Press `Ctrl+C` to stop the daemon cleanly and exit DAW mode.
+> [!TIP]
+> **Using Synth Plugin MIDI Learn (e.g., Vital, Surge, Diva) While the Daemon Is Running**
+>
+> In `Device`/`Volume`/`Pan`/`Send A`/`Send B` pot modes, the Launchkey routes its 8 knobs to Port 2 (DAW), which the REAPER profile maps to **REAPER OSC** (`/fxparam/1..8/value`). A plugin's internal right-click **Learn MIDI Assignment** only listens to MIDI CCs on the track input.
+>
+> Three ways to control plugins:
+> 1. **Hardware `Custom` pot mode (`Shift` + `Custom` pot pad, or click `Custom` in `lkmini-gui`)**: Knobs immediately send standard MIDI CCs on Port 1 into Vital's MIDI Learn while DAW pads, buttons, and LEDs keep running on Port 2. (Set `default_pot_mode = "custom"` in your profile if you prefer Custom pots on startup.)
+> 2. **Daemon-managed MIDI CC pot bank (`type = "cc"`)**: Emit MIDI CCs through `lkmini-daemon Out` with soft takeover enabled, and set the plugin track's input to **All MIDI Inputs** (or `lkmini-daemon Out`).
+> 3. **REAPER's own FX Learn**: Click **Param -> FX parameter list -> Learn...** in REAPER's plugin header (with **Allow binding messages to REAPER actions and FX learn** enabled in REAPER's OSC settings) to bind DAW-mode OSC knobs directly.
+
+### Renoise
+
+Switch to the `renoise` profile in `lkmini-gui` (or set `default_profile = "renoise"` in `~/.config/lkmini-daemon/config.toml`). The bundled `renoise` profile ([examples/renoise.toml](examples/renoise.toml)) targets Renoise's `GlobalOscActions.lua` with a low-latency sample-slice MIDI pad bank (`slices`), a pattern/track OSC control bank (`pattern_control`), MIDI CC macro pots (`device`), and OSC mixer pots (`volume`, `pan`).
+
+1. **OSC**: Open **Edit -> Preferences -> OSC**:
+   - Check **Enable Server**
+   - Protocol: `UDP`, Port: `8000` (matches `osc.target_addr`)
+2. **MIDI**: Open **Edit -> Preferences -> MIDI**:
+   - Select `Launchkey Mini MK3 MIDI` (Port 1) as Master Keyboard.
+   - Add `lkmini-daemon Out` as an additional MIDI input for low-latency pad triggering and MIDI-mapped macros.
+   - Optional: Enable MIDI clock output to `lkmini-daemon Clock/In`.
 
 ## CLI Reference
 
@@ -96,7 +129,7 @@ Press `Ctrl+C` to stop the daemon cleanly and exit DAW mode.
 
 | Flag | Description |
 | --- | --- |
-| `-c, --config <PATH>` | Path to TOML config file (default: `$XDG_CONFIG_HOME/lkmini-daemon/config.toml` or `~/.config/lkmini-daemon/config.toml`). |
+| `-c, --config <PATH>` | Path to TOML config file (default: `$XDG_CONFIG_HOME/lkmini-daemon/config.toml` or `~/.config/lkmini-daemon/config.toml`; auto-created on first run if omitted). |
 | `-p, --profile <NAME>` | Activate a specific profile from the config (overrides `default_profile`). |
 | `--port <MATCH>` | Override the Port 2 ALSA port substring match. |
 | `--socket <PATH>` | Path to Unix domain socket for `lkmini-gui` IPC (default: `$XDG_RUNTIME_DIR/lkmini-daemon.sock`). |
@@ -116,50 +149,6 @@ Press `Ctrl+C` to stop the daemon cleanly and exit DAW mode.
 > [!TIP]
 > Use `lkmini-daemon --dump-daw` to verify control button channels and CC numbers on your hardware. If a firmware revision differs from the defaults, add an entry under `[midi.button_overrides.<button>]` in `config.toml` without recompiling.
 
-## DAW Setup
-
-### REAPER (7.x)
-
-The [examples/reaper.toml](examples/reaper.toml) config targets REAPER's built-in `Default.ReaperOSC` pattern and includes a 16-pad GM drum bank (`drums`), a C-minor chord and articulation keyswitch bank (`keys_keyswitches`), an OSC mixer bank (`mixer`), and pot banks for `device` (FX params), `volume`, `pan`, `send_a`, and `send_b`.
-
-Start `lkmini-daemon` **before** opening REAPER (or click **Reset all MIDI devices** in REAPER after starting it) so REAPER discovers the virtual ALSA ports.
-
-1. **OSC**: Open **Options -> Preferences -> Control/OSC/web -> Add**, set **Control surface mode** to **OSC (Open Sound Control)**:
-   - **Pattern config**: `Default`
-   - **Mode**: `Configure device IP+local port`
-   - Check **Receive on port**: `8000` (matches `osc.target_addr` in `config.toml`)
-   - Check **Send to port**: `9000` (matches `osc.listen_addr` in `config.toml`)
-   - **Device IP**: `127.0.0.1`
-   - Optional: Check **Allow binding messages to REAPER actions and FX learn** if you want to bind OSC controls via REAPER's **Param -> Learn**.
-2. **MIDI Inputs**: Open **Options -> Preferences -> Audio -> MIDI Inputs**:
-   - Right-click `Launchkey Mini MK3 MIDI` (Port 1) and enable input (for keyboard, pitch/mod, arp, and Custom-mode knobs).
-   - Right-click `lkmini-daemon Out` and enable input (for pad drums, chords, keyswitches, and daemon-emitted MIDI CCs). Also enable control messages if you map CCs to REAPER actions.
-   - Leave `Launchkey Mini MK3 DAW` (Port 2) **disabled** in REAPER so `lkmini-daemon` owns it exclusively.
-3. **MIDI Outputs** (optional, for tempo-synced flashing LEDs): Open **Options -> Preferences -> Audio -> MIDI Outputs**:
-   - Right-click `lkmini-daemon Clock/In` and enable output + **Send clock to this device**.
-
-> [!TIP]
-> **Using Synth Plugin MIDI Learn (e.g., Vital, Surge, Diva) While the Daemon Is Running**
->
-> When `lkmini-daemon` enters DAW mode, the Launchkey Mini MK3 switches its 8 rotary pots into `Device` mode (Port 2), which [examples/reaper.toml](examples/reaper.toml) routes to **REAPER OSC** (`/fxparam/1..8/value`) rather than track MIDI CCs. A synth plugin's built-in **Learn MIDI Assignment** (such as Vital's right-click MIDI Learn) only listens to MIDI CCs on the track input, so it will not see DAW-mode OSC knobs.
->
-> You have three ways to control plugins:
-> 1. **Switch the hardware pots to Custom mode (`Shift` + `Custom` pot pad)**: The 8 knobs immediately transmit MIDI CCs (default CC 21–28 on Ch 1) directly on Port 1 (`Launchkey Mini MK3 MIDI`) into Vital's MIDI Learn, while all DAW pads, transport buttons, and LEDs stay active on Port 2. (You can also set `default_pot_mode = "custom"` in your profile if you prefer Custom pots on startup.)
-> 2. **Map a daemon pot bank to MIDI CCs (`type = "cc"`)**: Route knobs through `lkmini-daemon Out` with soft takeover enabled, and set the plugin track's MIDI input to **All MIDI Inputs** (or `lkmini-daemon Out`).
-> 3. **Use REAPER's own FX Learn**: In REAPER's plugin wrapper, click **Param -> FX parameter list -> Learn...** (with **Allow binding messages to REAPER actions and FX learn** enabled in REAPER's OSC settings) to bind DAW-mode OSC knobs directly.
-
-### Renoise
-
-The [examples/renoise.toml](examples/renoise.toml) config targets Renoise's `GlobalOscActions.lua` and includes a low-latency sample-slice MIDI pad bank (`slices`), a pattern/track OSC control bank (`pattern_control`), MIDI CC macro pots (`device`), and OSC mixer pots (`volume`, `pan`).
-
-1. **OSC**: Open **Edit -> Preferences -> OSC**:
-   - Check **Enable Server**
-   - Protocol: `UDP`, Port: `8000` (matches `osc.target_addr`)
-2. **MIDI**: Open **Edit -> Preferences -> MIDI**:
-   - Select `Launchkey Mini MK3 MIDI` (Port 1) as Master Keyboard.
-   - Add `lkmini-daemon Out` as an additional MIDI input for low-latency pad triggering and MIDI-mapped macros.
-   - Optional: Enable MIDI clock output to `lkmini-daemon Clock/In`.
-
 ## Configuration Reference
 
 ### Pad Indexing
@@ -171,12 +160,12 @@ In Session layout, the 16 pads are indexed `0..=15`:
 
 ### Pad Action Types
 
-Each `[[profiles.<name>.banks.pads]]` entry sets `pad = 0..15` and `type`:
+Each `[[profiles.<name>.banks.pads]]` entry sets `pad = 0..15`, optional `label = "..."`, and `type`:
 
 | `type` | Key Fields | Description |
 | --- | --- | --- |
 | `note` | `channel`, `note`, `velocity_mode` (`passthrough` \| `fixed`), `fixed_velocity`, `color_idle`, `color_active` | Sends Note On/Off to `lkmini-daemon Out`. |
-| `chord` | `channel`, `notes` (array), `velocity_mode`, `fixed_velocity`, `color_idle`, `color_active` | Sends simultaneous Note On/Off messages to `lkmini-daemon Out`. |
+| `chord` | `channel`, `notes` (array, up to 16 notes), `velocity_mode`, `fixed_velocity`, `color_idle`, `color_active` | Sends simultaneous Note On/Off messages to `lkmini-daemon Out`. |
 | `cc` | `channel`, `cc`, `mode` (`momentary` \| `toggle`), `on_value`, `off_value`, `color_idle`, `color_active`, `led_mode_active` | Sends MIDI CC to `lkmini-daemon Out`. |
 | `osc` | `address`, `args`, `off_args`, `mode` (`momentary` \| `toggle`), `feedback_address`, `color_idle`, `color_active`, `led_mode_active` | Sends UDP OSC; updates state and LED on matching `feedback_address`. |
 | `bank_select` | `target_bank`, `color_idle`, `color_active` | Switches to `target_bank` in the current profile. |
@@ -187,7 +176,7 @@ Each `[[profiles.<name>.banks.pads]]` entry sets `pad = 0..15` and `type`:
 
 Define pot banks with `[[profiles.<name>.pot_banks]]`, optionally scoped by `pot_mode` (`device`, `volume`, `pan`, `send_a`, `send_b`, `custom`) and/or `pad_bank` (bank name). When both are present, resolution prefers an exact `(pot_mode, pad_bank)` match, then `pot_mode`-only, then `pad_bank`-only, then wildcard.
 
-Each `[[profiles.<name>.pot_banks.pots]]` sets `pot = 0..7` and `type`:
+Each `[[profiles.<name>.pot_banks.pots]]` sets `pot = 0..7`, optional `label = "..."`, and `type`:
 
 - `cc`: `channel` (`1..=16`), `cc` (`0..=127`), optional `min`/`max` (`0..=127`).
 - `osc`: `address`, optional `min`/`max` (`f32`, default `0.0..1.0`), optional `feedback_address`.
@@ -229,33 +218,36 @@ cc = 115
 
 `led_mode_active` accepts `solid` (default, Ch 1), `flashing` (Ch 2, tempo-synced when MIDI clock is sent to `lkmini-daemon Clock/In`), or `pulsing` (Ch 3).
 
-## Running as a systemd User Service
+## Managing the systemd User Service
 
-An example user service unit is provided at [contrib/lkmini-daemon.service](contrib/lkmini-daemon.service).
+If installed via the `.deb` package, the unit file is already installed at `/usr/lib/systemd/user/lkmini-daemon.service`—just enable and start it:
+
+```bash
+systemctl --user enable --now lkmini-daemon
+```
+
+If installed from source via `cargo install --path crates/lkmini-daemon`, copy [contrib/lkmini-daemon.service](contrib/lkmini-daemon.service) first:
 
 ```bash
 mkdir -p ~/.config/systemd/user
 cp contrib/lkmini-daemon.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now lkmini-daemon.service
+systemctl --user enable --now lkmini-daemon
 ```
 
 Check service status and logs:
 
 ```bash
-systemctl --user status lkmini-daemon.service
-journalctl --user -u lkmini-daemon.service -f
+systemctl --user status lkmini-daemon
+journalctl --user -u lkmini-daemon -f
 ```
-
-> [!NOTE]
-> The unit file assumes the binary is installed at `~/.cargo/bin/lkmini-daemon` (via `cargo install --path .`) and the config lives at `~/.config/lkmini-daemon/config.toml`. Adjust `ExecStart` if you installed elsewhere.
 
 ## Development and Testing
 
-Run the workspace tests, formatter, and linter:
+Run the workspace formatter, linter, and unit/integration tests:
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --all-targets --locked
 ```

@@ -90,9 +90,23 @@ fn run(cli: Cli) -> Result<()> {
         return cmd_dump_daw(&cli);
     }
 
-    let config_path = cli.config.unwrap_or_else(default_config_path);
-    info!(path = %config_path.display(), "loading configuration");
-    let config = Config::load(&config_path)?;
+    let (config_path, config) = if let Some(path) = cli.config {
+        info!(path = %path.display(), "loading configuration");
+        let cfg = Config::load(&path)?;
+        (path, cfg)
+    } else {
+        let path = default_config_path();
+        let (cfg, created) = Config::load_or_init_default(&path)?;
+        if created {
+            info!(
+                path = %path.display(),
+                "created starter configuration with REAPER and Renoise profiles"
+            );
+        } else {
+            info!(path = %path.display(), "loading configuration");
+        }
+        (path, cfg)
+    };
     let initial_profile = config.resolve_initial_profile(cli.profile.as_deref())?;
     info!(profile = %initial_profile, "selected profile");
 

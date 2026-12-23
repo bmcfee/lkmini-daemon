@@ -5,7 +5,7 @@ After=sound.target pipewire.service pipewire-pulse.service
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/lkmini-daemon --config %h/.config/lkmini-daemon/config.toml
+ExecStart=%h/.cargo/bin/lkmini-daemon
 Restart=on-failure
 RestartSec=2
 KillSignal=SIGTERM

@@ -72,6 +72,7 @@ jobs:
           DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
           set -euo pipefail
+          umask 022
           mkdir -p dist
 
           # 1. Tarball (.tar.gz)
@@ -82,7 +83,7 @@ jobs:
           strip "${STAGE}/bin/lkmini-daemon" "${STAGE}/bin/lkmini-gui"
           cp README.md "${STAGE}/"
           cp examples/*.toml "${STAGE}/examples/"
-          cp contrib/lkmini-daemon.service "${STAGE}/contrib/"
+          cp contrib/lkmini-daemon.service contrib/lkmini-gui.desktop contrib/lkmini-gui.svg "${STAGE}/contrib/"
           tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
           # 2. Debian package (.deb)
@@ -91,6 +92,8 @@ jobs:
             "${DEB_ROOT}/DEBIAN" \
             "${DEB_ROOT}/usr/bin" \
             "${DEB_ROOT}/usr/lib/systemd/user" \
+            "${DEB_ROOT}/usr/share/applications" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
             "${DEB_ROOT}/usr/share/doc/lkmini-daemon/examples"
 
           install -m 0755 "${STAGE}/bin/lkmini-daemon" "${DEB_ROOT}/usr/bin/lkmini-daemon"
@@ -99,8 +102,29 @@ jobs:
             contrib/lkmini-daemon.service \
             > "${DEB_ROOT}/usr/lib/systemd/user/lkmini-daemon.service"
           chmod 0644 "${DEB_ROOT}/usr/lib/systemd/user/lkmini-daemon.service"
+          install -m 0644 contrib/lkmini-gui.desktop "${DEB_ROOT}/usr/share/applications/lkmini-gui.desktop"
+          install -m 0644 contrib/lkmini-gui.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/lkmini-gui.svg"
           install -m 0644 README.md "${DEB_ROOT}/usr/share/doc/lkmini-daemon/README.md"
           install -m 0644 examples/*.toml "${DEB_ROOT}/usr/share/doc/lkmini-daemon/examples/"
+
+          cat > "${DEB_ROOT}/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = "configure" ]; then
+            if command -v update-desktop-database >/dev/null 2>&1; then
+              update-desktop-database -q /usr/share/applications || true
+            fi
+            if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+              gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+            fi
+            echo ""
+            echo "lkmini-daemon installed. To start it automatically on login, run:"
+            echo "  systemctl --user enable --now lkmini-daemon"
+            echo "Then launch 'Launchkey Mini MK3' (lkmini-gui) from your application menu."
+            echo ""
+          fi
+          EOF
+          chmod 0755 "${DEB_ROOT}/DEBIAN/postinst"
 
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
           Package: lkmini-daemon
