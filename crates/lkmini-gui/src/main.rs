@@ -43,6 +43,7 @@ fn main() -> ExitCode {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("lkmini-gui")
             .with_title("lkmini-gui — Launchkey Mini MK3")
             .with_inner_size(initial_size)
             .with_min_inner_size([680.0, 300.0]),

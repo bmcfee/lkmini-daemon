@@ -3,7 +3,7 @@ Type=Application
 Name=Launchkey Mini MK3
 GenericName=MIDI/OSC Controller Editor
 Comment=Visual configuration editor and live HUD for lkmini-daemon
-Exec=/usr/bin/lkmini-gui
+Exec=lkmini-gui
 Icon=lkmini-gui
 Terminal=false
 Categories=AudioVideo;Audio;Midi;
@@ -13,4 +13,4 @@ Actions=hud;
 
 [Desktop Action hud]
 Name=Launch Compact HUD
-Exec=/usr/bin/lkmini-gui --hud
+Exec=lkmini-gui --hud
