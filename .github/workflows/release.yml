@@ -81,7 +81,7 @@ jobs:
           cp target/release/lkmini-daemon "${STAGE}/bin/lkmini-daemon"
           cp target/release/lkmini-gui "${STAGE}/bin/lkmini-gui"
           strip "${STAGE}/bin/lkmini-daemon" "${STAGE}/bin/lkmini-gui"
-          cp README.md "${STAGE}/"
+          cp README.md LICENSE "${STAGE}/"
           cp examples/*.toml "${STAGE}/examples/"
           cp contrib/lkmini-daemon.service contrib/lkmini-gui.desktop contrib/lkmini-gui.svg "${STAGE}/contrib/"
           tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
@@ -105,6 +105,7 @@ jobs:
           install -m 0644 contrib/lkmini-gui.desktop "${DEB_ROOT}/usr/share/applications/lkmini-gui.desktop"
           install -m 0644 contrib/lkmini-gui.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/lkmini-gui.svg"
           install -m 0644 README.md "${DEB_ROOT}/usr/share/doc/lkmini-daemon/README.md"
+          install -m 0644 LICENSE "${DEB_ROOT}/usr/share/doc/lkmini-daemon/copyright"
           install -m 0644 examples/*.toml "${DEB_ROOT}/usr/share/doc/lkmini-daemon/examples/"
 
           cat > "${DEB_ROOT}/DEBIAN/postinst" <<'EOF'

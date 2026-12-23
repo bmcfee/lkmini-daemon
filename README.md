@@ -251,3 +251,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --all-targets --locked
 ```
+
+## License
+
+Licensed under the BSD 3-Clause License. See [LICENSE](LICENSE) for details.
