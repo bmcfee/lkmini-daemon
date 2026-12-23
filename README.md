@@ -51,7 +51,16 @@ That's it:
 
 ### Option 2: Pre-built Linux Tarball
 
-Download `lkmini-daemon-<version>-<arch>.tar.gz` from [GitHub Releases](https://github.com/bmcfee/lkmini-daemon/releases), extract it, and copy `bin/lkmini-daemon` and `bin/lkmini-gui` onto your `$PATH` (e.g., `~/.local/bin/`).
+Download `lkmini-daemon-<version>-<arch>.tar.gz` from [GitHub Releases](https://github.com/bmcfee/lkmini-daemon/releases), extract it, and install the binaries onto your `$PATH`:
+
+```bash
+tar -xzf lkmini-daemon-*.tar.gz
+cd lkmini-daemon-*
+install -Dm755 bin/lkmini-daemon ~/.local/bin/lkmini-daemon
+install -Dm755 bin/lkmini-gui ~/.local/bin/lkmini-gui
+```
+
+Then follow [Desktop and systemd Integration](#desktop-and-systemd-integration) below.
 
 ### Option 3: Build from Source
 
@@ -69,6 +78,43 @@ Or build the workspace locally without installing:
 cargo build --workspace --release
 # Binaries: ./target/release/lkmini-daemon and ./target/release/lkmini-gui
 ```
+
+### Desktop and systemd Integration
+
+The `.deb` package sets up the systemd service, desktop launcher, and icon automatically. If you installed from a tarball or built from source, install them for your user account:
+
+1. **Install and enable the systemd user service**:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/lkmini-daemon.service ~/.config/systemd/user/
+```
+
+If you installed `lkmini-daemon` to `~/.local/bin/` (instead of `~/.cargo/bin/`), update `ExecStart` in the copied unit file:
+
+```bash
+sed -i 's|%h/.cargo/bin/lkmini-daemon|%h/.local/bin/lkmini-daemon|' \
+  ~/.config/systemd/user/lkmini-daemon.service
+```
+
+Then reload systemd and start the daemon:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now lkmini-daemon
+```
+
+2. **Install the desktop launcher and icon for `lkmini-gui`**:
+
+```bash
+install -Dm644 contrib/lkmini-gui.desktop ~/.local/share/applications/lkmini-gui.desktop
+install -Dm644 contrib/lkmini-gui.svg ~/.local/share/icons/hicolor/scalable/apps/lkmini-gui.svg
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+gtk-update-icon-cache -q -t -f ~/.local/share/icons/hicolor 2>/dev/null || true
+```
+
+> [!NOTE]
+> Graphical desktop sessions (GNOME/KDE) often do not source `~/.bashrc`, so `~/.cargo/bin` may not be in the GUI launcher's `$PATH`. If `lkmini-gui` was installed with `cargo install`, either symlink it into `~/.local/bin/lkmini-gui` or replace `Exec=lkmini-gui` with the full absolute path (e.g., `Exec=/home/<user>/.cargo/bin/lkmini-gui`, since `.desktop` files do not expand `$HOME` or `~`) in `~/.local/share/applications/lkmini-gui.desktop`.
 
 ## Daily Use
 
@@ -220,26 +266,19 @@ cc = 115
 
 ## Managing the systemd User Service
 
-If installed via the `.deb` package, the unit file is already installed at `/usr/lib/systemd/user/lkmini-daemon.service`—just enable and start it:
+If installed via the `.deb` package, the unit file is already installed at `/usr/lib/systemd/user/lkmini-daemon.service` (for tarball/source installs, see [Desktop and systemd Integration](#desktop-and-systemd-integration)).
 
 ```bash
+# Enable on login and start immediately
 systemctl --user enable --now lkmini-daemon
-```
 
-If installed from source via `cargo install --path crates/lkmini-daemon`, copy [contrib/lkmini-daemon.service](contrib/lkmini-daemon.service) first:
-
-```bash
-mkdir -p ~/.config/systemd/user
-cp contrib/lkmini-daemon.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now lkmini-daemon
-```
-
-Check service status and logs:
-
-```bash
+# Check status and follow logs
 systemctl --user status lkmini-daemon
 journalctl --user -u lkmini-daemon -f
+
+# Restart or stop
+systemctl --user restart lkmini-daemon
+systemctl --user stop lkmini-daemon
 ```
 
 ## Development and Testing
