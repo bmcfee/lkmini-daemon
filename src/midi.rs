@@ -21,21 +21,13 @@ pub trait MidiSink {
 
 /// Enumerate all available ALSA MIDI input and output port names.
 pub fn list_ports() -> Result<(Vec<String>, Vec<String>)> {
-    let midi_in =
-        MidiInput::new("lkmini-daemon-list-in").map_err(|e| DaemonError::MidiInit(e.to_string()))?;
+    let midi_in = MidiInput::new("lkmini-daemon-list-in")
+        .map_err(|e| DaemonError::MidiInit(e.to_string()))?;
     let midi_out = MidiOutput::new("lkmini-daemon-list-out")
         .map_err(|e| DaemonError::MidiInit(e.to_string()))?;
 
-    let inputs = midi_in
-        .ports()
-        .iter()
-        .filter_map(|p| midi_in.port_name(p).ok())
-        .collect();
-    let outputs = midi_out
-        .ports()
-        .iter()
-        .filter_map(|p| midi_out.port_name(p).ok())
-        .collect();
+    let inputs = port_names_in(&midi_in);
+    let outputs = port_names_out(&midi_out);
 
     Ok((inputs, outputs))
 }
@@ -80,10 +72,7 @@ pub fn find_hardware_port_index(
         return None;
     }
 
-    let lower_terms: Vec<String> = match_terms
-        .iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
+    let lower_terms: Vec<String> = match_terms.iter().map(|t| t.to_ascii_lowercase()).collect();
 
     // Primary match: contains all terms (e.g., "Launchkey Mini MK3" + "DAW").
     if let Some((idx, _)) = candidates
@@ -232,20 +221,20 @@ pub fn start_midi_subsystem(
     cli_port_override: Option<String>,
     event_tx: Sender<Event>,
 ) -> Result<(AlsaMidiSink, MidiGuard)> {
-    let vout_client = MidiOutput::new("lkmini-daemon")
-        .map_err(|e| DaemonError::MidiInit(e.to_string()))?;
+    let vout_client =
+        MidiOutput::new("lkmini-daemon").map_err(|e| DaemonError::MidiInit(e.to_string()))?;
     let virtual_out = vout_client
         .create_virtual(&cfg.virtual_out_name)
         .map_err(|e| DaemonError::MidiConnect(format!("virtual out: {e}")))?;
     info!(port = %cfg.virtual_out_name, "created ALSA virtual MIDI output port");
 
-    let vin_client = MidiInput::new("lkmini-daemon")
-        .map_err(|e| DaemonError::MidiInit(e.to_string()))?;
+    let vin_client =
+        MidiInput::new("lkmini-daemon").map_err(|e| DaemonError::MidiInit(e.to_string()))?;
     let vin_tx = event_tx.clone();
     let virtual_in = vin_client
         .create_virtual(
             &cfg.virtual_in_name,
-            move |_stamp, msg, _| {
+            move |_stamp, msg, ()| {
                 if !msg.is_empty() {
                     let _ = vin_tx.send(Event::VirtualMidiIn(msg.to_vec()));
                 }
@@ -265,11 +254,11 @@ pub fn start_midi_subsystem(
         .name("midi-hotplug".to_string())
         .spawn(move || {
             run_hotplug_monitor(
-                monitor_cfg,
-                effective_override,
-                monitor_hw_out,
-                event_tx,
-                stop_rx,
+                &monitor_cfg,
+                effective_override.as_deref(),
+                &monitor_hw_out,
+                &event_tx,
+                &stop_rx,
             );
         })?;
 
@@ -304,11 +293,11 @@ fn port_names_out(midi_out: &MidiOutput) -> Vec<String> {
 }
 
 fn run_hotplug_monitor(
-    cfg: MidiConfig,
-    port_override: Option<String>,
-    hardware_out: Arc<Mutex<Option<HardwareOut>>>,
-    event_tx: Sender<Event>,
-    stop_rx: Receiver<()>,
+    cfg: &MidiConfig,
+    port_override: Option<&str>,
+    hardware_out: &Arc<Mutex<Option<HardwareOut>>>,
+    event_tx: &Sender<Event>,
+    stop_rx: &Receiver<()>,
 ) {
     let poll_interval = Duration::from_millis(cfg.poll_interval_ms.max(100));
     let mut hw_in_conn: Option<(MidiInputConnection<()>, String)> = None;
@@ -367,19 +356,19 @@ fn run_hotplug_monitor(
             // Disconnected: probe with persistent clients before opening connection clients.
             let found_in = find_hardware_port_index(
                 &in_names,
-                port_override.as_deref(),
+                port_override,
                 &cfg.hardware_port_match,
                 &ignore,
             );
             let found_out = find_hardware_port_index(
                 &out_names,
-                port_override.as_deref(),
+                port_override,
                 &cfg.hardware_port_match,
                 &ignore,
             );
 
             if found_in.is_some() && found_out.is_some() {
-                match try_connect_hardware(&cfg, port_override.as_deref(), event_tx.clone()) {
+                match try_connect_hardware(cfg, port_override, event_tx.clone()) {
                     Ok((in_conn, hw_out, in_name)) => {
                         info!(
                             in_port = %in_name,
@@ -438,18 +427,14 @@ pub fn try_connect_hardware(
         .iter()
         .map(|p| midi_in.port_name(p).unwrap_or_default())
         .collect();
-    let in_idx = find_hardware_port_index(
-        &in_names,
-        port_override,
-        &cfg.hardware_port_match,
-        &ignore,
-    )
-    .ok_or_else(|| {
-            DaemonError::PortNotFound(format!(
-                "input port matching {:?} (override={port_override:?})",
-                cfg.hardware_port_match
-            ))
-        })?;
+    let in_idx =
+        find_hardware_port_index(&in_names, port_override, &cfg.hardware_port_match, &ignore)
+            .ok_or_else(|| {
+                DaemonError::PortNotFound(format!(
+                    "input port matching {:?} (override={port_override:?})",
+                    cfg.hardware_port_match
+                ))
+            })?;
     let in_name = in_names[in_idx].clone();
 
     let midi_out = MidiOutput::new("lkmini-daemon-hw-out")
@@ -478,7 +463,7 @@ pub fn try_connect_hardware(
         .connect(
             &in_ports[in_idx],
             "lkmini-hw-in",
-            move |_stamp, msg, _| {
+            move |_stamp, msg, ()| {
                 if !msg.is_empty() {
                     let _ = event_tx.send(Event::HardwareMidi(msg.to_vec()));
                 }
@@ -503,9 +488,16 @@ mod tests {
             "lkmini-daemon:lkmini-daemon Out 128:0".to_string(),
         ];
         let terms = vec!["Launchkey Mini MK3".to_string(), "DAW".to_string()];
-        let ignore = ["lkmini-daemon Out", "lkmini-daemon Clock/In", "lkmini-daemon"];
+        let ignore = [
+            "lkmini-daemon Out",
+            "lkmini-daemon Clock/In",
+            "lkmini-daemon",
+        ];
 
-        assert_eq!(find_hardware_port_index(&ports, None, &terms, &ignore), Some(2));
+        assert_eq!(
+            find_hardware_port_index(&ports, None, &terms, &ignore),
+            Some(2)
+        );
     }
 
     #[test]

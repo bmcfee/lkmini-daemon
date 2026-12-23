@@ -324,7 +324,9 @@ mod tests {
         let mut engine: SoftTakeoverEngine<&str> = SoftTakeoverEngine::new();
 
         // Initially no target -> catches immediately
-        assert!(engine.process_hw("vol", 0, 20, TakeoverMode::Pickup).is_some());
+        assert!(engine
+            .process_hw("vol", 0, 20, TakeoverMode::Pickup)
+            .is_some());
         assert!(engine.state(&"vol", 0).unwrap().caught);
 
         // External DAW OSC update moves target to 0.8 (~101.6)
@@ -348,11 +350,15 @@ mod tests {
         let mut engine: SoftTakeoverEngine<&str> = SoftTakeoverEngine::new();
 
         // On bank A, set pot 0 to 20 (~0.157)
-        assert!(engine.process_hw("A", 0, 20, TakeoverMode::Pickup).is_some());
+        assert!(engine
+            .process_hw("A", 0, 20, TakeoverMode::Pickup)
+            .is_some());
 
         // Switch to bank B and turn physical pot 0 up to 100 (~0.787)
         engine.on_bank_switch(&"B");
-        assert!(engine.process_hw("B", 0, 100, TakeoverMode::Pickup).is_some());
+        assert!(engine
+            .process_hw("B", 0, 100, TakeoverMode::Pickup)
+            .is_some());
 
         // Switch back to bank A (whose target is 20/127, while physical pot is at 100)
         engine.on_bank_switch(&"A");
@@ -387,7 +393,10 @@ mod tests {
 
         // Move halfway from 20 toward 127 -> ~73
         let mid = pot.process(73, TakeoverMode::Scale).unwrap();
-        assert!(mid > 0.8 && mid < 1.0, "expected interpolation in (0.8, 1.0), got {mid}");
+        assert!(
+            mid > 0.8 && mid < 1.0,
+            "expected interpolation in (0.8, 1.0), got {mid}"
+        );
         assert!(!pot.caught);
 
         // Reach top endpoint 127 -> reaches 1.0 and becomes caught

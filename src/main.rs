@@ -28,7 +28,7 @@ struct Cli {
     #[arg(short, long, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Profile name to activate at startup (overrides config default_profile).
+    /// Profile name to activate at startup (overrides config `default_profile`).
     #[arg(short, long, value_name = "NAME")]
     profile: Option<String>,
 
@@ -45,7 +45,7 @@ struct Cli {
     #[arg(long)]
     dump_daw: bool,
 
-    /// Enable debug logging (overridden by RUST_LOG if set).
+    /// Enable debug logging (overridden by `RUST_LOG` if set).
     #[arg(short, long)]
     verbose: bool,
 }
@@ -135,21 +135,18 @@ fn cmd_list_ports() -> Result<()> {
 
 fn cmd_dump_daw(cli: &Cli) -> Result<()> {
     // Load button overrides & port matching from config if available.
-    let (midi_cfg, button_map) = match &cli.config {
-        Some(path) => {
-            let cfg = Config::load(path)?;
+    let (midi_cfg, button_map) = if let Some(path) = &cli.config {
+        let cfg = Config::load(path)?;
+        let map = cfg.build_button_map();
+        (cfg.midi, map)
+    } else {
+        let def_path = default_config_path();
+        if def_path.exists() {
+            let cfg = Config::load(&def_path)?;
             let map = cfg.build_button_map();
             (cfg.midi, map)
-        }
-        None => {
-            let def_path = default_config_path();
-            if def_path.exists() {
-                let cfg = Config::load(&def_path)?;
-                let map = cfg.build_button_map();
-                (cfg.midi, map)
-            } else {
-                (MidiConfig::default(), ButtonMap::default())
-            }
+        } else {
+            (MidiConfig::default(), ButtonMap::default())
         }
     };
 
@@ -208,10 +205,7 @@ impl Drop for SignalGuard {
     }
 }
 
-fn spawn_signal_handler(
-    event_tx: Sender<Event>,
-    shutdown: Arc<AtomicBool>,
-) -> Result<SignalGuard> {
+fn spawn_signal_handler(event_tx: Sender<Event>, shutdown: Arc<AtomicBool>) -> Result<SignalGuard> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     let handle = signals.handle();
     let thread = thread::Builder::new()

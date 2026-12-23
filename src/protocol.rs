@@ -367,10 +367,7 @@ pub const fn encode_button_led(addr: ButtonAddress, mode: LedMode, color: u8) ->
 /// Returns `true` if `msg` is a 1-byte MIDI realtime clock/transport message (`0xF8`, `0xFA`, `0xFB`, `0xFC`).
 #[inline]
 pub const fn is_realtime_clock(msg: &[u8]) -> bool {
-    matches!(
-        msg,
-        [MIDI_CLOCK] | [MIDI_START] | [MIDI_CONTINUE] | [MIDI_STOP]
-    )
+    matches!(msg, [MIDI_CLOCK | MIDI_START | MIDI_CONTINUE | MIDI_STOP])
 }
 
 /// Decoded Port 2 DAW message.
@@ -725,7 +722,10 @@ mod tests {
             Some([0x91, 0x60, 5])
         );
         // Another pad and a button
-        assert_eq!(cache.set_pad(8, LedMode::Pulsing, 45), Some([0x92, 0x70, 45]));
+        assert_eq!(
+            cache.set_pad(8, LedMode::Pulsing, 45),
+            Some([0x92, 0x70, 45])
+        );
         assert_eq!(
             cache.set_button(BTN_SCENE_LAUNCH, LedMode::Solid, 13),
             Some([0xB0, 104, 13])
@@ -785,13 +785,7 @@ mod tests {
         );
 
         // Override Play to Ch 1 CC 50
-        map.set(
-            ControlButton::Play,
-            ButtonAddress {
-                channel: 0,
-                cc: 50,
-            },
-        );
+        map.set(ControlButton::Play, ButtonAddress { channel: 0, cc: 50 });
         assert_eq!(
             decode_daw_message(&[0xBF, 115, 127], &map),
             DawMessage::Unknown

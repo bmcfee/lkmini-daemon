@@ -94,10 +94,12 @@ pub fn start_osc_bridge(
             source,
         })?;
 
-    let tx_socket = rx_socket.try_clone().map_err(|source| DaemonError::OscSocket {
-        addr: cfg.listen_addr.clone(),
-        source,
-    })?;
+    let tx_socket = rx_socket
+        .try_clone()
+        .map_err(|source| DaemonError::OscSocket {
+            addr: cfg.listen_addr.clone(),
+            source,
+        })?;
 
     let thread_shutdown = Arc::clone(&shutdown);
     let listen_label = cfg.listen_addr.clone();

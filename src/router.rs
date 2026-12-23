@@ -144,12 +144,7 @@ impl Router {
     }
 
     /// Run the blocking event loop until `Event::Shutdown` or channel disconnection.
-    pub fn run(
-        &mut self,
-        rx: &Receiver<Event>,
-        midi: &mut dyn MidiSink,
-        osc: &mut dyn OscSink,
-    ) {
+    pub fn run(&mut self, rx: &Receiver<Event>, midi: &mut dyn MidiSink, osc: &mut dyn OscSink) {
         while let Ok(event) = rx.recv() {
             if self.handle_event(event, midi, osc).is_break() {
                 break;
@@ -356,10 +351,6 @@ impl Router {
                 led_mode_active,
                 ..
             } => {
-                let addr = address.clone();
-                let on_args = args.clone();
-                let off_args = off_args.clone();
-                let mode = *mode;
                 let idle = color_idle.index();
                 let active = color_active.index();
                 let active_mode = *led_mode_active;
@@ -367,8 +358,8 @@ impl Router {
                 match mode {
                     TriggerMode::Momentary => {
                         let osc_msg = OscMessage {
-                            addr,
-                            args: convert_osc_args(&on_args),
+                            addr: address.clone(),
+                            args: convert_osc_args(args),
                         };
                         if let Err(err) = osc.send_osc(osc_msg) {
                             warn!(error = %err, "failed to send pad OSC message");
@@ -378,10 +369,9 @@ impl Router {
                     TriggerMode::Toggle => {
                         let next = !self.pad_toggles[profile_idx][bank_idx][pad_idx];
                         self.pad_toggles[profile_idx][bank_idx][pad_idx] = next;
-                        let out_args = toggle_osc_args(next, &on_args, off_args.as_deref());
                         let osc_msg = OscMessage {
-                            addr,
-                            args: out_args,
+                            addr: address.clone(),
+                            args: toggle_osc_args(next, args, off_args.as_deref()),
                         };
                         if let Err(err) = osc.send_osc(osc_msg) {
                             warn!(error = %err, "failed to send pad toggle OSC message");
@@ -628,12 +618,7 @@ impl Router {
                                 midi,
                             );
                         } else {
-                            self.write_button_led(
-                                button,
-                                LedMode::Solid,
-                                color_idle.index(),
-                                midi,
-                            );
+                            self.write_button_led(button, LedMode::Solid, color_idle.index(), midi);
                         }
                     }
                 }
@@ -681,12 +666,7 @@ impl Router {
                                 midi,
                             );
                         } else {
-                            self.write_button_led(
-                                button,
-                                LedMode::Solid,
-                                color_idle.index(),
-                                midi,
-                            );
+                            self.write_button_led(button, LedMode::Solid, color_idle.index(), midi);
                         }
                     }
                     TriggerMode::Toggle => {
@@ -708,12 +688,7 @@ impl Router {
                                 midi,
                             );
                         } else {
-                            self.write_button_led(
-                                button,
-                                LedMode::Solid,
-                                color_idle.index(),
-                                midi,
-                            );
+                            self.write_button_led(button, LedMode::Solid, color_idle.index(), midi);
                         }
                     }
                 }
@@ -849,8 +824,11 @@ impl Router {
                                     let norm = ((f32::from(d2) - f32::from(*min))
                                         / (f32::from(*max) - f32::from(*min)))
                                     .clamp(0.0, 1.0);
-                                    self.takeover
-                                        .update_target((profile_idx, pb_idx), entry.pot, norm);
+                                    self.takeover.update_target(
+                                        (profile_idx, pb_idx),
+                                        entry.pot,
+                                        norm,
+                                    );
                                 }
                             }
                         }
@@ -1254,6 +1232,7 @@ fn toggle_osc_args(
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn extract_osc_scalar(args: &[OscType]) -> Option<f32> {
     match args.first()? {
         OscType::Float(f) => Some(*f),
@@ -1583,11 +1562,19 @@ max = 127
 
         // 7. Switching pot mode to Volume routes pot 0 to virtual CC 7 on Ch 1
         assert!(router
-            .handle_event(Event::HardwareMidi(vec![0xBF, 0x09, 0x01]), &mut midi, &mut osc)
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 0x09, 0x01]),
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert_eq!(router.active_pot_mode(), PotMode::Volume);
         assert!(router
-            .handle_event(Event::HardwareMidi(vec![0xBF, 21, 100]), &mut midi, &mut osc)
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 21, 100]),
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert_eq!(midi.virt, vec![vec![0xB0, 7, 100]]);
         midi.virt.clear();
@@ -1712,7 +1699,11 @@ led_mode_active = "flashing"
 
         // Press Play button (Ch 16 CC 115 = 127), receive DAW feedback /play 1.0, then release Play
         assert!(router
-            .handle_event(Event::HardwareMidi(vec![0xBF, 115, 127]), &mut midi, &mut osc)
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 115, 127]),
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert!(router
             .handle_event(
@@ -1739,7 +1730,11 @@ led_mode_active = "flashing"
         // Same check for momentary OSC Pad 0 with flashing feedback LED
         let pad0_note = session_pad_to_note(0).unwrap();
         assert!(router
-            .handle_event(Event::HardwareMidi(vec![0x90, pad0_note, 127]), &mut midi, &mut osc)
+            .handle_event(
+                Event::HardwareMidi(vec![0x90, pad0_note, 127]),
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert!(router
             .handle_event(
@@ -1754,7 +1749,11 @@ led_mode_active = "flashing"
         midi.hw.clear();
 
         assert!(router
-            .handle_event(Event::HardwareMidi(vec![0x80, pad0_note, 0]), &mut midi, &mut osc)
+            .handle_event(
+                Event::HardwareMidi(vec![0x80, pad0_note, 0]),
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert!(
             midi.hw.is_empty(),
@@ -1809,7 +1808,11 @@ color_active = 21
         // Press Pad 7 on bank "a" -> switches to bank "b"; Pad 7 on bank "b" should paint idle (9), not active (21)
         let pad7_note = session_pad_to_note(7).unwrap();
         assert!(router
-            .handle_event(Event::HardwareMidi(vec![0x90, pad7_note, 127]), &mut midi, &mut osc)
+            .handle_event(
+                Event::HardwareMidi(vec![0x90, pad7_note, 127]),
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert_eq!(router.active_bank_name(), "b");
         assert!(midi
@@ -1821,7 +1824,11 @@ color_active = 21
 
         // Releasing Pad 7 must NOT emit bank "b"'s momentary CC 64 = 0
         assert!(router
-            .handle_event(Event::HardwareMidi(vec![0x80, pad7_note, 0]), &mut midi, &mut osc)
+            .handle_event(
+                Event::HardwareMidi(vec![0x80, pad7_note, 0]),
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert!(
             midi.virt.is_empty(),

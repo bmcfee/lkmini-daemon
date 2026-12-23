@@ -18,9 +18,7 @@ use crate::soft_takeover::TakeoverMode;
 pub fn default_config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg)
-                .join("lkmini-daemon")
-                .join("config.toml");
+            return PathBuf::from(xdg).join("lkmini-daemon").join("config.toml");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -51,7 +49,7 @@ impl<'de> Deserialize<'de> for Color {
     {
         struct ColorVisitor;
 
-        impl<'de> Visitor<'de> for ColorVisitor {
+        impl Visitor<'_> for ColorVisitor {
             type Value = Color;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -612,11 +610,9 @@ impl ProfileConfig {
                     .position(|pb| pb.pot_mode == Some(pot_mode) && pb.pad_bank.is_none())
             })
             .or_else(|| {
-                self.pot_banks
-                    .iter()
-                    .position(|pb| {
-                        pb.pot_mode.is_none() && pb.pad_bank.as_deref() == Some(pad_bank_name)
-                    })
+                self.pot_banks.iter().position(|pb| {
+                    pb.pot_mode.is_none() && pb.pad_bank.as_deref() == Some(pad_bank_name)
+                })
             })
             .or_else(|| {
                 self.pot_banks
