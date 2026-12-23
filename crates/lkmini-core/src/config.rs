@@ -11,7 +11,31 @@ use crate::protocol::{
     named_palette_color, ButtonAddress, ButtonMap, ControlButton, LedMode, PotMode,
     MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
 };
-use crate::soft_takeover::TakeoverMode;
+
+/// Configurable soft-takeover strategy for rotary pots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TakeoverMode {
+    /// Suppress output until the physical knob reaches or crosses `target_value`.
+    #[default]
+    Pickup,
+    /// Immediately emit hardware values without suppression.
+    PassThrough,
+    /// Smoothly interpolate from `target_value` toward endpoints until caught or at 0/127.
+    Scale,
+}
+
+impl TakeoverMode {
+    pub const ALL: [Self; 3] = [Self::Pickup, Self::PassThrough, Self::Scale];
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Pickup => "Pickup",
+            Self::PassThrough => "Pass-Through",
+            Self::Scale => "Scale",
+        }
+    }
+}
 
 /// Default configuration path: `$XDG_CONFIG_HOME/lkmini-daemon/config.toml` or
 /// `$HOME/.config/lkmini-daemon/config.toml`.
@@ -93,7 +117,7 @@ impl<'de> Deserialize<'de> for Color {
 }
 
 /// Top-level daemon configuration loaded from TOML.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default)]
     pub midi: MidiConfig,
@@ -110,6 +134,31 @@ pub struct Config {
 }
 
 impl Config {
+    /// Construct a minimal valid configuration (used when starting GUI offline without a file).
+    pub fn minimal_default() -> Self {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "default".to_string(),
+            ProfileConfig {
+                default_bank: Some("bank_1".to_string()),
+                default_pot_mode: PotMode::Device,
+                banks: vec![PadBankConfig {
+                    name: "bank_1".to_string(),
+                    pads: Vec::new(),
+                }],
+                pot_banks: Vec::new(),
+                buttons: BTreeMap::new(),
+            },
+        );
+        Self {
+            midi: MidiConfig::default(),
+            osc: OscConfig::default(),
+            takeover: TakeoverConfig::default(),
+            default_profile: Some("default".to_string()),
+            profiles,
+        }
+    }
+
     /// Load and validate a configuration file from disk.
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).map_err(|source| DaemonError::ConfigRead {
@@ -315,9 +364,9 @@ impl Config {
             }
         }
 
-        for (btn, action) in &profile.buttons {
+        for (btn, entry) in &profile.buttons {
             let ctx = format!("profile '{name}' button '{btn}'");
-            self.validate_button_action(action, &bank_names, &ctx)?;
+            self.validate_button_action(&entry.action, &bank_names, &ctx)?;
         }
 
         Ok(())
@@ -487,13 +536,13 @@ fn validate_osc_address(addr: &str, ctx: &str) -> Result<()> {
 }
 
 /// MIDI subsystem configuration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MidiConfig {
     /// Substrings used to match Launchkey Mini MK3 Port 2 (case-insensitive).
     #[serde(default = "default_hardware_match")]
     pub hardware_port_match: Vec<String>,
     /// Optional explicit port substring override (CLI `--port` takes precedence).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_port_override: Option<String>,
     /// Name of the ALSA virtual output port exposed to DAWs.
     #[serde(default = "default_virtual_out_name")]
@@ -526,7 +575,7 @@ impl Default for MidiConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ButtonOverrideConfig {
     /// 1-indexed MIDI channel (`1..=16`).
     pub channel: u8,
@@ -535,7 +584,7 @@ pub struct ButtonOverrideConfig {
 }
 
 /// Bidirectional UDP OSC configuration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OscConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -556,16 +605,16 @@ impl Default for OscConfig {
 }
 
 /// Soft-takeover default configuration.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct TakeoverConfig {
     #[serde(default)]
     pub mode: TakeoverMode,
 }
 
 /// A named profile containing pad banks, pot banks, and control button bindings.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ProfileConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_bank: Option<String>,
     #[serde(default)]
     pub default_pot_mode: PotMode,
@@ -574,7 +623,7 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub pot_banks: Vec<PotBankConfig>,
     #[serde(default)]
-    pub buttons: BTreeMap<ControlButton, ButtonAction>,
+    pub buttons: BTreeMap<ControlButton, ButtonEntry>,
 }
 
 impl ProfileConfig {
@@ -623,7 +672,7 @@ impl ProfileConfig {
 }
 
 /// One 16-pad bank/page.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PadBankConfig {
     pub name: String,
     #[serde(default)]
@@ -631,9 +680,12 @@ pub struct PadBankConfig {
 }
 
 /// A single pad assignment (`0..=15`) inside a `PadBankConfig`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PadEntry {
     pub pad: u8,
+    /// Optional human-readable label displayed in `lkmini-gui`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(flatten)]
     pub action: PadAction,
 }
@@ -654,7 +706,7 @@ pub enum TriggerMode {
     Toggle,
 }
 
-/// Typed OSC argument value representable in TOML.
+/// Typed OSC argument value representable in TOML and JSON.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum OscArgValue {
@@ -676,7 +728,7 @@ impl OscArgValue {
 }
 
 /// Action executed when a Session pad (`0..=15`) is pressed/released.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PadAction {
     Note {
@@ -726,11 +778,11 @@ pub enum PadAction {
         address: String,
         #[serde(default)]
         args: Vec<OscArgValue>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         off_args: Option<Vec<OscArgValue>>,
         #[serde(default)]
         mode: TriggerMode,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback_address: Option<String>,
         #[serde(default)]
         color_idle: Color,
@@ -767,28 +819,119 @@ pub enum PadAction {
     },
 }
 
+impl PadAction {
+    pub fn colors(&self) -> (Color, Color) {
+        match self {
+            Self::Note {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::Chord {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::Cc {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::Osc {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::BankSelect {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::NextBank {
+                color_idle,
+                color_active,
+            }
+            | Self::PrevBank {
+                color_idle,
+                color_active,
+            }
+            | Self::ProfileSelect {
+                color_idle,
+                color_active,
+                ..
+            } => (*color_idle, *color_active),
+        }
+    }
+
+    pub fn colors_mut(&mut self) -> (&mut Color, &mut Color) {
+        match self {
+            Self::Note {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::Chord {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::Cc {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::Osc {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::BankSelect {
+                color_idle,
+                color_active,
+                ..
+            }
+            | Self::NextBank {
+                color_idle,
+                color_active,
+            }
+            | Self::PrevBank {
+                color_idle,
+                color_active,
+            }
+            | Self::ProfileSelect {
+                color_idle,
+                color_active,
+                ..
+            } => (color_idle, color_active),
+        }
+    }
+}
+
 /// Rotary pot bank definition keyed by hardware `PotMode` and/or active pad bank name.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PotBankConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pot_mode: Option<PotMode>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad_bank: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<TakeoverMode>,
     #[serde(default)]
     pub pots: Vec<PotEntry>,
 }
 
 /// A single rotary pot assignment (`0..=7`).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct PotEntry {
     pub pot: u8,
+    /// Optional human-readable label displayed in `lkmini-gui`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(flatten)]
     pub action: PotAction,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PotAction {
     Cc {
@@ -806,24 +949,34 @@ pub enum PotAction {
         min: f32,
         #[serde(default = "default_osc_max")]
         max: f32,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback_address: Option<String>,
     },
 }
 
+/// A single control button binding with an optional display label.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ButtonEntry {
+    /// Optional human-readable label displayed in `lkmini-gui`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub action: ButtonAction,
+}
+
 /// Action bound to a transport or navigation control button.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ButtonAction {
     Osc {
         address: String,
         #[serde(default)]
         args: Vec<OscArgValue>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         off_args: Option<Vec<OscArgValue>>,
         #[serde(default)]
         mode: TriggerMode,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback_address: Option<String>,
         #[serde(default)]
         color_idle: Color,
@@ -914,16 +1067,20 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    }
+
     #[test]
     fn parse_example_reaper_toml() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/reaper.toml");
+        let path = workspace_root().join("examples/reaper.toml");
         let cfg = Config::load(&path).expect("examples/reaper.toml must parse and validate");
         assert!(cfg.profiles.contains_key("reaper"));
     }
 
     #[test]
     fn parse_example_renoise_toml() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/renoise.toml");
+        let path = workspace_root().join("examples/renoise.toml");
         let cfg = Config::load(&path).expect("examples/renoise.toml must parse and validate");
         assert!(cfg.profiles.contains_key("renoise"));
     }

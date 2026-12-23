@@ -1,16 +1,25 @@
-[package]
-name = "lkmini-daemon"
+[workspace]
+members = [
+    "crates/lkmini-core",
+    "crates/lkmini-daemon",
+    "crates/lkmini-gui",
+]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "Standalone Linux MIDI/OSC daemon for the Novation Launchkey Mini MK3"
 license = "MIT"
 
-[dependencies]
+[workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+lkmini-core = { path = "crates/lkmini-core" }
 midir = "0.10"
 rosc = "0.11"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 signal-hook = "0.3"
 thiserror = "2.0"
 toml = "0.8"

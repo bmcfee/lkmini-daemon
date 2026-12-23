@@ -45,17 +45,18 @@ sudo apt install libasound2-dev pkg-config
 
 ### Build and Install
 
-Clone the repository and install the binary to `~/.cargo/bin/lkmini-daemon`:
+Clone the repository and install the headless daemon and/or desktop GUI to `~/.cargo/bin/`:
 
 ```bash
-cargo install --path .
+cargo install --path crates/lkmini-daemon
+cargo install --path crates/lkmini-gui
 ```
 
-Or build locally without installing:
+Or build the entire workspace locally without installing:
 
 ```bash
-cargo build --release
-# Binary is at ./target/release/lkmini-daemon
+cargo build --workspace --release
+# Binaries are at ./target/release/lkmini-daemon and ./target/release/lkmini-gui
 ```
 
 ## Quick Start
@@ -77,24 +78,40 @@ lkmini-daemon --list-ports
 
 You should see both Launchkey ports listed (for example `Launchkey Mini MK3 MIDI Port` and `Launchkey Mini MK3 DAW Port`). By default, `lkmini-daemon` selects Port 2 by matching `"Launchkey Mini MK3"` + `"DAW"` (falling back to the second matching port if `"DAW"` is absent from the ALSA name).
 
-3. **Run the daemon**:
+3. **Run the daemon** (and optionally launch the visual editor / live HUD):
 
 ```bash
 lkmini-daemon
+# In another terminal (or offline without the daemon):
+lkmini-gui
+# Compact live HUD mode:
+lkmini-gui --hud
 ```
 
-Press `Ctrl+C` to stop cleanly and exit DAW mode.
+Press `Ctrl+C` to stop the daemon cleanly and exit DAW mode.
 
 ## CLI Reference
+
+### `lkmini-daemon`
 
 | Flag | Description |
 | --- | --- |
 | `-c, --config <PATH>` | Path to TOML config file (default: `$XDG_CONFIG_HOME/lkmini-daemon/config.toml` or `~/.config/lkmini-daemon/config.toml`). |
 | `-p, --profile <NAME>` | Activate a specific profile from the config (overrides `default_profile`). |
 | `--port <MATCH>` | Override the Port 2 ALSA port substring match. |
+| `--socket <PATH>` | Path to Unix domain socket for `lkmini-gui` IPC (default: `$XDG_RUNTIME_DIR/lkmini-daemon.sock`). |
+| `--no-ipc` | Disable the Unix domain socket IPC server. |
 | `--list-ports` | Print all ALSA MIDI input and output port names and exit. |
 | `--dump-daw` | Enter DAW mode on Port 2, print every raw hex message and its decoded representation to stdout, and exit DAW mode cleanly on `Ctrl+C`. |
 | `-v, --verbose` | Enable debug logging (overridden if `RUST_LOG` is set). |
+
+### `lkmini-gui`
+
+| Flag | Description |
+| --- | --- |
+| `-c, --config <PATH>` | Path to TOML config file (used for Offline Mode direct editing/saving when the daemon is not running). |
+| `-s, --socket <PATH>` | Path to `lkmini-daemon` Unix domain socket. |
+| `--hud` | Launch directly in compact live HUD mode (hides the Inspector panel). |
 
 > [!TIP]
 > Use `lkmini-daemon --dump-daw` to verify control button channels and CC numbers on your hardware. If a firmware revision differs from the defaults, add an entry under `[midi.button_overrides.<button>]` in `config.toml` without recompiling.
@@ -235,9 +252,10 @@ journalctl --user -u lkmini-daemon.service -f
 
 ## Development and Testing
 
-Run the unit tests and linter:
+Run the workspace tests, formatter, and linter:
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 ```

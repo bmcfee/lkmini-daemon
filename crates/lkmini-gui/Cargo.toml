@@ -1,0 +1,15 @@
+[package]
+name = "lkmini-gui"
+description = "Interactive egui visual editor and live HUD for lkmini-daemon (Novation Launchkey Mini MK3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+crossbeam-channel.workspace = true
+eframe.workspace = true
+lkmini-core.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,21 +1,25 @@
 use crossbeam_channel::Receiver;
-use rosc::{OscMessage, OscType};
-use std::collections::BTreeMap;
-use std::ops::ControlFlow;
-use tracing::{debug, info, trace, warn};
-
-use crate::config::{
+use lkmini_core::config::{
     ButtonAction, Config, OscArgValue, PadAction, PotAction, ProfileConfig, TriggerMode,
     VelocityMode,
 };
-use crate::error::Result;
+use lkmini_core::error::Result;
+use lkmini_core::ipc::{atomic_write_config, DaemonToGui, GuiToDaemon, PotTelemetry};
+use lkmini_core::protocol::{
+    decode_daw_message, encode_led_target, encode_pad_layout, encode_pot_mode, is_realtime_clock,
+    note_to_session_pad, ButtonMap, ControlButton, DawMessage, LedCache, LedMode, LedState,
+    LedTarget, PadLayout, PotMode, DAW_MODE_ENTER, DAW_MODE_EXIT, MAX_CHORD_NOTES, PAD_COUNT,
+    POT_COUNT,
+};
+use rosc::{OscMessage, OscType};
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use tracing::{debug, info, trace, warn};
+
+use crate::ipc_server::IpcBroadcaster;
 use crate::midi::MidiSink;
 use crate::osc::OscSink;
-use crate::protocol::{
-    decode_daw_message, encode_pad_layout, encode_pot_mode, is_realtime_clock, note_to_session_pad,
-    ButtonMap, ControlButton, DawMessage, LedCache, LedMode, LedState, PadLayout, PotMode,
-    DAW_MODE_ENTER, DAW_MODE_EXIT, MAX_CHORD_NOTES, PAD_COUNT,
-};
 use crate::soft_takeover::SoftTakeoverEngine;
 
 /// Events processed by the central single-threaded router.
@@ -24,8 +28,14 @@ pub enum Event {
     HardwareMidi(Vec<u8>),
     VirtualMidiIn(Vec<u8>),
     OscIn(OscMessage),
-    DeviceConnected,
+    DeviceConnected {
+        port_name: Option<String>,
+    },
     DeviceDisconnected,
+    IpcCommand {
+        client_id: u64,
+        command: GuiToDaemon,
+    },
     Shutdown,
 }
 
@@ -59,7 +69,7 @@ impl ActivePadNotes {
     }
 }
 
-/// Central single-threaded MIDI/OSC routing state machine.
+/// Central single-threaded MIDI/OSC/IPC routing state machine.
 pub struct Router {
     config: Config,
     profile_names: Vec<String>,
@@ -67,6 +77,7 @@ pub struct Router {
     active_bank_idx: usize,
     active_pot_mode: PotMode,
     active_pot_bank_idx: Option<usize>,
+    shift_held: bool,
     button_map: ButtonMap,
     led_cache: LedCache,
     takeover: SoftTakeoverEngine<(usize, usize)>,
@@ -75,6 +86,9 @@ pub struct Router {
     active_pad_notes: [ActivePadNotes; PAD_COUNT],
     button_toggles: Vec<BTreeMap<ControlButton, bool>>,
     connected: bool,
+    device_port_name: Option<String>,
+    ipc: Option<IpcBroadcaster>,
+    config_path: Option<PathBuf>,
 }
 
 impl Router {
@@ -84,7 +98,7 @@ impl Router {
             .iter()
             .position(|p| p == initial_profile)
             .ok_or_else(|| {
-                crate::error::DaemonError::ConfigValidation(format!(
+                lkmini_core::error::DaemonError::ConfigValidation(format!(
                     "initial profile '{initial_profile}' not found"
                 ))
             })?;
@@ -105,13 +119,14 @@ impl Router {
         let bank_name = &profile.banks[active_bank_idx].name;
         let active_pot_bank_idx = profile.resolve_pot_bank(active_pot_mode, bank_name);
 
-        Ok(Self {
+        let mut router = Self {
             config,
             profile_names,
             active_profile_idx,
             active_bank_idx,
             active_pot_mode,
             active_pot_bank_idx,
+            shift_held: false,
             button_map,
             led_cache: LedCache::new(),
             takeover: SoftTakeoverEngine::new(),
@@ -120,7 +135,18 @@ impl Router {
             active_pad_notes: [ActivePadNotes::default(); PAD_COUNT],
             button_toggles,
             connected: false,
-        })
+            device_port_name: None,
+            ipc: None,
+            config_path: None,
+        };
+        router.sync_led_cache_for_active_view();
+        Ok(router)
+    }
+
+    pub fn with_ipc(mut self, ipc: Option<IpcBroadcaster>, config_path: Option<PathBuf>) -> Self {
+        self.ipc = ipc;
+        self.config_path = config_path;
+        self
     }
 
     pub fn active_profile_name(&self) -> &str {
@@ -143,6 +169,57 @@ impl Router {
         &self.config.profiles[&self.profile_names[self.active_profile_idx]]
     }
 
+    fn pot_telemetry(&self, pot: u8) -> PotTelemetry {
+        let hw_value = self.takeover.physical_hw(pot);
+        if let Some(pb_idx) = self.active_pot_bank_idx {
+            if let Some(st) = self.takeover.state(&(self.active_profile_idx, pb_idx), pot) {
+                return PotTelemetry {
+                    index: pot,
+                    hw_value: hw_value.or(st.last_hw_value),
+                    target_value: st.target_value,
+                    caught: st.caught,
+                };
+            }
+        }
+        PotTelemetry {
+            index: pot,
+            hw_value,
+            target_value: None,
+            caught: true,
+        }
+    }
+
+    pub fn build_full_state(&self) -> DaemonToGui {
+        let pots = std::array::from_fn(|i| self.pot_telemetry(i as u8));
+        DaemonToGui::FullState {
+            device_connected: self.connected,
+            port_name: self.device_port_name.clone(),
+            config: Box::new(self.config.clone()),
+            active_profile: self.active_profile_name().to_string(),
+            active_bank: self.active_bank_name().to_string(),
+            active_pot_mode: self.active_pot_mode,
+            shift_held: self.shift_held,
+            pad_leds: self.led_cache.pad_snapshot(),
+            pad_pressed: self.pad_pressed,
+            pots,
+        }
+    }
+
+    fn emit_ipc(&self, msg: &DaemonToGui) {
+        if let Some(ref ipc) = self.ipc {
+            ipc.broadcast(msg);
+        }
+    }
+
+    fn emit_mode_changed(&self) {
+        self.emit_ipc(&DaemonToGui::ModeChanged {
+            active_profile: self.active_profile_name().to_string(),
+            active_bank: self.active_bank_name().to_string(),
+            active_pot_mode: self.active_pot_mode,
+            shift_held: self.shift_held,
+        });
+    }
+
     /// Run the blocking event loop until `Event::Shutdown` or channel disconnection.
     pub fn run(&mut self, rx: &Receiver<Event>, midi: &mut dyn MidiSink, osc: &mut dyn OscSink) {
         while let Ok(event) = rx.recv() {
@@ -160,13 +237,24 @@ impl Router {
         osc: &mut dyn OscSink,
     ) -> ControlFlow<()> {
         match event {
-            Event::DeviceConnected => {
+            Event::DeviceConnected { port_name } => {
                 self.connected = true;
+                self.device_port_name = port_name.clone();
                 self.initialize_hardware(midi);
+                self.emit_ipc(&DaemonToGui::DeviceStatus {
+                    connected: true,
+                    port_name,
+                });
             }
             Event::DeviceDisconnected => {
                 self.connected = false;
+                self.device_port_name = None;
+                self.shift_held = false;
                 self.release_all_active_notes(midi);
+                self.emit_ipc(&DaemonToGui::DeviceStatus {
+                    connected: false,
+                    port_name: None,
+                });
             }
             Event::HardwareMidi(bytes) => {
                 self.handle_hardware_midi(&bytes, midi, osc);
@@ -176,6 +264,9 @@ impl Router {
             }
             Event::OscIn(msg) => {
                 self.handle_osc_in(&msg, midi);
+            }
+            Event::IpcCommand { client_id, command } => {
+                self.handle_ipc_command(client_id, command, midi, osc);
             }
             Event::Shutdown => {
                 info!("router shutting down");
@@ -188,6 +279,183 @@ impl Router {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    fn handle_ipc_command(
+        &mut self,
+        client_id: u64,
+        command: GuiToDaemon,
+        midi: &mut dyn MidiSink,
+        osc: &mut dyn OscSink,
+    ) {
+        match command {
+            GuiToDaemon::RequestFullState => {
+                if let Some(ref ipc) = self.ipc {
+                    ipc.send_to(client_id, self.build_full_state());
+                }
+            }
+            GuiToDaemon::ApplyConfig { config, persist } => {
+                let res = self.apply_config(*config, persist, midi);
+                match res {
+                    Ok(()) => {
+                        if let Some(ref ipc) = self.ipc {
+                            ipc.send_to(
+                                client_id,
+                                DaemonToGui::ConfigApplied {
+                                    ok: true,
+                                    error: None,
+                                },
+                            );
+                        }
+                        self.emit_ipc(&self.build_full_state());
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "rejected IPC ApplyConfig");
+                        if let Some(ref ipc) = self.ipc {
+                            ipc.send_to(
+                                client_id,
+                                DaemonToGui::ConfigApplied {
+                                    ok: false,
+                                    error: Some(err.to_string()),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            GuiToDaemon::SelectProfile(name) => {
+                if self.profile_names.iter().any(|p| p == &name) {
+                    self.switch_profile_by_name(&name, midi);
+                    self.emit_ipc(&self.build_full_state());
+                }
+            }
+            GuiToDaemon::SelectBank(name) => {
+                if self.active_profile().find_bank_index(&name).is_some() {
+                    self.switch_bank_by_name(&name, midi);
+                    self.emit_ipc(&self.build_full_state());
+                }
+            }
+            GuiToDaemon::SelectPotMode(mode) => {
+                if mode != self.active_pot_mode {
+                    self.active_pot_mode = mode;
+                    if self.connected {
+                        let _ = midi.send_hardware(&encode_pot_mode(mode));
+                    }
+                    self.refresh_active_pot_bank();
+                    self.emit_mode_changed();
+                    self.emit_ipc(&self.build_full_state());
+                }
+            }
+            GuiToDaemon::PreviewLed {
+                target,
+                mode,
+                color,
+            } => {
+                if self.connected {
+                    if let Some(bytes) = encode_led_target(target, mode, color) {
+                        let _ = midi.send_hardware(&bytes);
+                    }
+                }
+            }
+            GuiToDaemon::ClearLedPreview => {
+                if self.connected {
+                    self.led_cache.for_each_flush(|msg| {
+                        let _ = midi.send_hardware(&msg);
+                    });
+                }
+            }
+            GuiToDaemon::SimulatePad { index, pressed } => {
+                if pressed {
+                    self.handle_pad_press(index, 100, midi, osc);
+                } else {
+                    self.handle_pad_release(index, midi, osc);
+                }
+            }
+        }
+    }
+
+    fn apply_config(
+        &mut self,
+        new_config: Config,
+        persist: bool,
+        midi: &mut dyn MidiSink,
+    ) -> Result<()> {
+        new_config.validate()?;
+        if persist {
+            if let Some(ref path) = self.config_path {
+                atomic_write_config(path, &new_config)?;
+                info!(path = %path.display(), "persisted updated configuration atomically");
+            }
+        }
+
+        let prev_profile = self.active_profile_name().to_string();
+        let prev_bank = self.active_bank_name().to_string();
+
+        self.release_all_active_notes(midi);
+        self.pad_pressed = [false; PAD_COUNT];
+
+        let new_profile_names: Vec<String> = new_config.profiles.keys().cloned().collect();
+        let next_profile_idx = new_profile_names
+            .iter()
+            .position(|p| p == &prev_profile)
+            .or_else(|| {
+                new_config
+                    .default_profile
+                    .as_deref()
+                    .and_then(|d| new_profile_names.iter().position(|p| p == d))
+            })
+            .unwrap_or(0);
+
+        let next_profile = &new_config.profiles[&new_profile_names[next_profile_idx]];
+        let next_bank_idx = next_profile
+            .find_bank_index(&prev_bank)
+            .unwrap_or_else(|| next_profile.initial_bank_index());
+
+        let new_pad_toggles: Vec<Vec<[bool; PAD_COUNT]>> = new_profile_names
+            .iter()
+            .map(|pname| {
+                let banks = &new_config.profiles[pname].banks;
+                let old_p_idx = self.profile_names.iter().position(|p| p == pname);
+                banks
+                    .iter()
+                    .map(|b| {
+                        if let Some(op) = old_p_idx {
+                            if let Some(ob) = self.config.profiles[pname].find_bank_index(&b.name) {
+                                return self.pad_toggles[op][ob];
+                            }
+                        }
+                        [false; PAD_COUNT]
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let new_button_toggles: Vec<BTreeMap<ControlButton, bool>> = new_profile_names
+            .iter()
+            .map(|pname| {
+                if let Some(op) = self.profile_names.iter().position(|p| p == pname) {
+                    self.button_toggles[op].clone()
+                } else {
+                    BTreeMap::new()
+                }
+            })
+            .collect();
+
+        self.button_map = new_config.build_button_map();
+        self.config = new_config;
+        self.profile_names = new_profile_names;
+        self.active_profile_idx = next_profile_idx;
+        self.active_bank_idx = next_bank_idx;
+        self.pad_toggles = new_pad_toggles;
+        self.button_toggles = new_button_toggles;
+        self.takeover.clear_banks();
+        let bank_name = self.active_bank_name().to_string();
+        self.active_pot_bank_idx = self
+            .active_profile()
+            .resolve_pot_bank(self.active_pot_mode, &bank_name);
+
+        self.repaint_leds_diff(midi);
+        Ok(())
     }
 
     fn initialize_hardware(&mut self, midi: &mut dyn MidiSink) {
@@ -252,8 +520,12 @@ impl Router {
             return;
         }
         self.pad_pressed[pad_idx] = true;
+        self.emit_ipc(&DaemonToGui::PadActivity {
+            index: pad,
+            pressed: true,
+            velocity,
+        });
 
-        // Look up the pad action in the active bank without cloning on the MIDI note hot path.
         let bank_idx = self.active_bank_idx;
         let profile_idx = self.active_profile_idx;
         let profile_name = &self.profile_names[profile_idx];
@@ -412,8 +684,12 @@ impl Router {
         }
         let was_pressed = self.pad_pressed[pad_idx];
         self.pad_pressed[pad_idx] = false;
+        self.emit_ipc(&DaemonToGui::PadActivity {
+            index: pad,
+            pressed: false,
+            velocity: 0,
+        });
 
-        // Always release any notes originally triggered by this pad (prevents stuck notes across bank switches).
         let active_notes = self.active_pad_notes[pad_idx];
         if active_notes.len > 0 {
             for &n in active_notes.as_slice() {
@@ -423,7 +699,6 @@ impl Router {
             self.active_pad_notes[pad_idx].clear();
         }
 
-        // If a bank or profile switch cleared `pad_pressed`, do not fire release actions on the new bank.
         if !was_pressed {
             return;
         }
@@ -517,40 +792,43 @@ impl Router {
             return;
         };
 
-        let Some(norm) = self
+        let output = self
             .takeover
-            .process_hw((profile_idx, pb_idx), pot, value, mode)
-        else {
-            trace!(pot, value, "pot output suppressed by soft takeover");
-            return;
-        };
+            .process_hw((profile_idx, pb_idx), pot, value, mode);
+        let telemetry = self.pot_telemetry(pot);
 
-        match &entry.action {
-            PotAction::Cc {
-                channel,
-                cc,
-                min,
-                max,
-            } => {
-                let min_f = f32::from(*min);
-                let max_f = f32::from(*max);
-                let scaled = (min_f + norm * (max_f - min_f)).round().clamp(0.0, 127.0) as u8;
-                let msg = [0xB0 | (channel - 1), *cc, scaled];
-                let _ = midi.send_virtual(&msg);
-            }
-            PotAction::Osc {
-                address, min, max, ..
-            } => {
-                let scaled = min + norm * (max - min);
-                let osc_msg = OscMessage {
-                    addr: address.clone(),
-                    args: vec![OscType::Float(scaled)],
-                };
-                if let Err(err) = osc.send_osc(osc_msg) {
-                    warn!(error = %err, "failed to send pot OSC message");
+        if let Some(norm) = output {
+            match &entry.action {
+                PotAction::Cc {
+                    channel,
+                    cc,
+                    min,
+                    max,
+                } => {
+                    let min_f = f32::from(*min);
+                    let max_f = f32::from(*max);
+                    let scaled = (min_f + norm * (max_f - min_f)).round().clamp(0.0, 127.0) as u8;
+                    let msg = [0xB0 | (channel - 1), *cc, scaled];
+                    let _ = midi.send_virtual(&msg);
+                }
+                PotAction::Osc {
+                    address, min, max, ..
+                } => {
+                    let scaled = min + norm * (max - min);
+                    let osc_msg = OscMessage {
+                        addr: address.clone(),
+                        args: vec![OscType::Float(scaled)],
+                    };
+                    if let Err(err) = osc.send_osc(osc_msg) {
+                        warn!(error = %err, "failed to send pot OSC message");
+                    }
                 }
             }
+        } else {
+            trace!(pot, value, "pot output suppressed by soft takeover");
         }
+
+        self.emit_ipc(&DaemonToGui::PotUpdate(telemetry));
     }
 
     fn handle_pot_mode_change(&mut self, mode: PotMode) {
@@ -560,6 +838,10 @@ impl Router {
         debug!(from = %self.active_pot_mode, to = %mode, "pot mode changed");
         self.active_pot_mode = mode;
         self.refresh_active_pot_bank();
+        self.emit_mode_changed();
+        for pot in 0..POT_COUNT as u8 {
+            self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
+        }
     }
 
     fn handle_button(
@@ -569,13 +851,21 @@ impl Router {
         midi: &mut dyn MidiSink,
         osc: &mut dyn OscSink,
     ) {
+        if button == ControlButton::Shift {
+            if self.shift_held != pressed {
+                self.shift_held = pressed;
+                self.emit_mode_changed();
+            }
+            return;
+        }
+
         let profile_idx = self.active_profile_idx;
         let Some(action) = self
             .config
             .profiles
             .get(&self.profile_names[profile_idx])
             .and_then(|p| p.buttons.get(&button))
-            .cloned()
+            .map(|e| e.action.clone())
         else {
             return;
         };
@@ -745,7 +1035,6 @@ impl Router {
         let d2 = bytes[2] & 0x7F;
 
         match kind {
-            // Direct Session pad LED feedback on Ch 1 (solid), Ch 2 (flashing), Ch 3 (pulsing)
             0x90 if ch0 <= 2 => {
                 if let Some(pad) = note_to_session_pad(d1) {
                     let mode = match ch0 {
@@ -761,12 +1050,12 @@ impl Router {
                     self.write_pad_led(pad, LedMode::Solid, 0, midi);
                 }
             }
-            // MIDI CC feedback: update matching CC toggle pads and CC pot takeover targets
             0xB0 => {
                 let ch1 = ch0 + 1;
                 let profile_idx = self.active_profile_idx;
                 let active_bank_idx = self.active_bank_idx;
                 let mut pad_led_updates: Vec<(u8, LedMode, u8)> = Vec::new();
+                let mut updated_active_pots: Vec<u8> = Vec::new();
 
                 {
                     let profile = &self.config.profiles[&self.profile_names[profile_idx]];
@@ -829,6 +1118,9 @@ impl Router {
                                         entry.pot,
                                         norm,
                                     );
+                                    if self.active_pot_bank_idx == Some(pb_idx) {
+                                        updated_active_pots.push(entry.pot);
+                                    }
                                 }
                             }
                         }
@@ -837,6 +1129,9 @@ impl Router {
 
                 for (pad, mode, color) in pad_led_updates {
                     self.write_pad_led(pad, mode, color, midi);
+                }
+                for pot in updated_active_pots {
+                    self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
                 }
             }
             _ => {}
@@ -851,11 +1146,11 @@ impl Router {
         let active_bank_idx = self.active_bank_idx;
         let mut pad_led_updates: Vec<(u8, LedMode, u8)> = Vec::new();
         let mut btn_led_updates: Vec<(ControlButton, LedMode, u8)> = Vec::new();
+        let mut updated_active_pots: Vec<u8> = Vec::new();
 
         {
             let profile = &self.config.profiles[&self.profile_names[profile_idx]];
 
-            // 1. Update matching pad OSC feedback rules across all banks in the active profile.
             for (b_idx, bank) in profile.banks.iter().enumerate() {
                 for entry in &bank.pads {
                     if let PadAction::Osc {
@@ -888,15 +1183,14 @@ impl Router {
                 }
             }
 
-            // 2. Update matching button OSC feedback rules.
-            for (&btn, action) in &profile.buttons {
+            for (&btn, entry) in &profile.buttons {
                 if let ButtonAction::Osc {
                     feedback_address: Some(fb),
                     color_idle,
                     color_active,
                     led_mode_active,
                     ..
-                } = action
+                } = &entry.action
                 {
                     if fb == &msg.addr {
                         self.button_toggles[profile_idx].insert(btn, is_on);
@@ -909,7 +1203,6 @@ impl Router {
                 }
             }
 
-            // 3. Update matching pot OSC feedback targets in soft takeover.
             if let Some(raw) = numeric_val {
                 for (pb_idx, pb) in profile.pot_banks.iter().enumerate() {
                     for entry in &pb.pots {
@@ -924,6 +1217,9 @@ impl Router {
                                 let norm = ((raw - min) / (max - min)).clamp(0.0, 1.0);
                                 self.takeover
                                     .update_target((profile_idx, pb_idx), entry.pot, norm);
+                                if self.active_pot_bank_idx == Some(pb_idx) {
+                                    updated_active_pots.push(entry.pot);
+                                }
                                 trace!(
                                     addr = %msg.addr,
                                     pot = entry.pot,
@@ -942,6 +1238,9 @@ impl Router {
         }
         for (btn, mode, color) in btn_led_updates {
             self.write_button_led(btn, mode, color, midi);
+        }
+        for pot in updated_active_pots {
+            self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
         }
     }
 
@@ -973,6 +1272,7 @@ impl Router {
         );
         self.refresh_active_pot_bank();
         self.repaint_leds_diff(midi);
+        self.emit_mode_changed();
     }
 
     fn switch_profile_by_name(&mut self, target_profile: &str, midi: &mut dyn MidiSink) {
@@ -1011,6 +1311,7 @@ impl Router {
         }
         self.refresh_active_pot_bank();
         self.repaint_leds_diff(midi);
+        self.emit_mode_changed();
     }
 
     fn refresh_active_pot_bank(&mut self) {
@@ -1130,12 +1431,12 @@ impl Router {
         profile
             .buttons
             .iter()
-            .filter_map(|(&btn, action)| {
+            .filter_map(|(&btn, entry)| {
                 let toggled = self.button_toggles[profile_idx]
                     .get(&btn)
                     .copied()
                     .unwrap_or(false);
-                match action {
+                match &entry.action {
                     ButtonAction::Osc {
                         color_idle,
                         color_active,
@@ -1190,6 +1491,11 @@ impl Router {
             if self.connected {
                 let _ = midi.send_hardware(&msg);
             }
+            self.emit_ipc(&DaemonToGui::LedUpdate {
+                target: LedTarget::Pad(pad),
+                mode,
+                color: color & 0x7F,
+            });
         }
     }
 
@@ -1205,6 +1511,11 @@ impl Router {
                 if self.connected {
                     let _ = midi.send_hardware(&msg);
                 }
+                self.emit_ipc(&DaemonToGui::LedUpdate {
+                    target: LedTarget::Button(addr),
+                    mode,
+                    color: color & 0x7F,
+                });
             }
         }
     }
@@ -1247,7 +1558,7 @@ fn extract_osc_scalar(args: &[OscType]) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{encode_pad_led, session_pad_to_note};
+    use lkmini_core::protocol::{encode_pad_led, session_pad_to_note};
     use std::path::Path;
 
     #[derive(Default)]
@@ -1392,9 +1703,14 @@ max = 127
         let mut midi = MockMidi::default();
         let mut osc = MockOsc::default();
 
-        // 1. Device connected: sends DAW init, Session layout, Device pot mode, and initial LEDs
         assert!(router
-            .handle_event(Event::DeviceConnected, &mut midi, &mut osc)
+            .handle_event(
+                Event::DeviceConnected {
+                    port_name: Some("Launchkey Mini MK3 DAW".to_string())
+                },
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert_eq!(midi.hw[0], DAW_MODE_ENTER);
         assert_eq!(midi.hw[1], encode_pad_layout(PadLayout::Session));
@@ -1404,7 +1720,6 @@ max = 127
             .contains(&encode_pad_led(0, LedMode::Solid, 9).unwrap().to_vec()));
         midi.hw.clear();
 
-        // 2. Pad 0 Note press & release (passthrough velocity on Ch 10)
         let pad0_note = session_pad_to_note(0).unwrap();
         assert!(router
             .handle_event(
@@ -1436,7 +1751,6 @@ max = 127
         midi.virt.clear();
         midi.hw.clear();
 
-        // 3. Pad 1 Chord press & release (fixed velocity 90 on Ch 1, C major triad)
         let pad1_note = session_pad_to_note(1).unwrap();
         assert!(router
             .handle_event(
@@ -1465,7 +1779,6 @@ max = 127
         midi.virt.clear();
         midi.hw.clear();
 
-        // 4. Pad 2 Toggle CC + flashing LED
         let pad2_note = session_pad_to_note(2).unwrap();
         assert!(router
             .handle_event(
@@ -1482,7 +1795,6 @@ max = 127
         midi.virt.clear();
         midi.hw.clear();
 
-        // Toggle off
         assert!(router
             .handle_event(
                 Event::HardwareMidi(vec![0x90, pad2_note, 127]),
@@ -1498,7 +1810,6 @@ max = 127
         midi.virt.clear();
         midi.hw.clear();
 
-        // 5. Pad 3 Toggle OSC + OSC feedback updating pad LED
         let pad3_note = session_pad_to_note(3).unwrap();
         assert!(router
             .handle_event(
@@ -1517,7 +1828,6 @@ max = 127
         osc.sent.clear();
         midi.hw.clear();
 
-        // External DAW OSC feedback turns mute OFF -> pad 3 LED returns to idle (Solid 1)
         assert!(router
             .handle_event(
                 Event::OscIn(OscMessage {
@@ -1534,7 +1844,6 @@ max = 127
         );
         midi.hw.clear();
 
-        // 6. OSC feedback updates pot 0 soft-takeover target to 0.5
         assert!(router
             .handle_event(
                 Event::OscIn(OscMessage {
@@ -1546,13 +1855,11 @@ max = 127
             )
             .is_continue());
 
-        // Moving pot 0 below target (CC 21 = 20) is suppressed
         assert!(router
             .handle_event(Event::HardwareMidi(vec![0xBF, 21, 20]), &mut midi, &mut osc)
             .is_continue());
         assert!(osc.sent.is_empty());
 
-        // Crossing 0.5 at 65 catches and emits OSC
         assert!(router
             .handle_event(Event::HardwareMidi(vec![0xBF, 21, 65]), &mut midi, &mut osc)
             .is_continue());
@@ -1560,7 +1867,6 @@ max = 127
         assert_eq!(osc.sent[0].addr, "/fxparam/1/value");
         osc.sent.clear();
 
-        // 7. Switching pot mode to Volume routes pot 0 to virtual CC 7 on Ch 1
         assert!(router
             .handle_event(
                 Event::HardwareMidi(vec![0xBF, 0x09, 0x01]),
@@ -1579,7 +1885,6 @@ max = 127
         assert_eq!(midi.virt, vec![vec![0xB0, 7, 100]]);
         midi.virt.clear();
 
-        // 8. Bank switching via Pad 7 (`bank_select = "mixer"`) repaints LEDs
         let pad7_note = session_pad_to_note(7).unwrap();
         assert!(router
             .handle_event(
@@ -1594,14 +1899,12 @@ max = 127
             .contains(&encode_pad_led(0, LedMode::Solid, 23).unwrap().to_vec()));
         midi.hw.clear();
 
-        // 9. MIDI Beat Clock forwarding from virtual input to hardware Port 2
         assert!(router
             .handle_event(Event::VirtualMidiIn(vec![0xF8]), &mut midi, &mut osc)
             .is_continue());
         assert_eq!(midi.hw, vec![vec![0xF8]]);
         midi.hw.clear();
 
-        // 10. Clean Shutdown sends DAW_MODE_EXIT
         let flow = router.handle_event(Event::Shutdown, &mut midi, &mut osc);
         assert!(flow.is_break());
         assert_eq!(midi.hw, vec![DAW_MODE_EXIT.to_vec()]);
@@ -1615,10 +1918,13 @@ max = 127
         let mut osc = MockOsc::default();
 
         assert!(router
-            .handle_event(Event::DeviceConnected, &mut midi, &mut osc)
+            .handle_event(
+                Event::DeviceConnected { port_name: None },
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
 
-        // Toggle Pad 2 ON (flashing red) and hold Pad 0 Note ON
         let pad2_note = session_pad_to_note(2).unwrap();
         let pad0_note = session_pad_to_note(0).unwrap();
         assert!(router
@@ -1638,16 +1944,18 @@ max = 127
         midi.virt.clear();
         midi.hw.clear();
 
-        // Unplug device: held Note 36 on Ch 10 is cleanly released
         assert!(router
             .handle_event(Event::DeviceDisconnected, &mut midi, &mut osc)
             .is_continue());
         assert_eq!(midi.virt, vec![vec![0x89, 36, 0]]);
         midi.hw.clear();
 
-        // Reconnect: re-enters DAW mode, Session layout, and replays Pad 2's flashing LED
         assert!(router
-            .handle_event(Event::DeviceConnected, &mut midi, &mut osc)
+            .handle_event(
+                Event::DeviceConnected { port_name: None },
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         assert_eq!(midi.hw[0], DAW_MODE_ENTER);
         assert_eq!(midi.hw[1], encode_pad_layout(PadLayout::Session));
@@ -1693,11 +2001,14 @@ led_mode_active = "flashing"
         let mut osc = MockOsc::default();
 
         assert!(router
-            .handle_event(Event::DeviceConnected, &mut midi, &mut osc)
+            .handle_event(
+                Event::DeviceConnected { port_name: None },
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         midi.hw.clear();
 
-        // Press Play button (Ch 16 CC 115 = 127), receive DAW feedback /play 1.0, then release Play
         assert!(router
             .handle_event(
                 Event::HardwareMidi(vec![0xBF, 115, 127]),
@@ -1717,17 +2028,11 @@ led_mode_active = "flashing"
             .is_continue());
         midi.hw.clear();
 
-        // Releasing Play button must NOT revert LED to idle (23) while DAW feedback is active
         assert!(router
             .handle_event(Event::HardwareMidi(vec![0xBF, 115, 0]), &mut midi, &mut osc)
             .is_continue());
-        assert!(
-            midi.hw.is_empty(),
-            "Play LED was unexpectedly overwritten on button release: {:?}",
-            midi.hw
-        );
+        assert!(midi.hw.is_empty());
 
-        // Same check for momentary OSC Pad 0 with flashing feedback LED
         let pad0_note = session_pad_to_note(0).unwrap();
         assert!(router
             .handle_event(
@@ -1755,11 +2060,7 @@ led_mode_active = "flashing"
                 &mut osc
             )
             .is_continue());
-        assert!(
-            midi.hw.is_empty(),
-            "Record pad LED was unexpectedly overwritten on pad release: {:?}",
-            midi.hw
-        );
+        assert!(midi.hw.is_empty());
     }
 
     #[test]
@@ -1800,12 +2101,15 @@ color_active = 21
         let mut osc = MockOsc::default();
 
         assert!(router
-            .handle_event(Event::DeviceConnected, &mut midi, &mut osc)
+            .handle_event(
+                Event::DeviceConnected { port_name: None },
+                &mut midi,
+                &mut osc
+            )
             .is_continue());
         midi.hw.clear();
         midi.virt.clear();
 
-        // Press Pad 7 on bank "a" -> switches to bank "b"; Pad 7 on bank "b" should paint idle (9), not active (21)
         let pad7_note = session_pad_to_note(7).unwrap();
         assert!(router
             .handle_event(
@@ -1822,7 +2126,6 @@ color_active = 21
             .hw
             .contains(&encode_pad_led(7, LedMode::Solid, 21).unwrap().to_vec()));
 
-        // Releasing Pad 7 must NOT emit bank "b"'s momentary CC 64 = 0
         assert!(router
             .handle_event(
                 Event::HardwareMidi(vec![0x80, pad7_note, 0]),
@@ -1830,10 +2133,6 @@ color_active = 21
                 &mut osc
             )
             .is_continue());
-        assert!(
-            midi.virt.is_empty(),
-            "Spurious CC emitted on new bank release: {:?}",
-            midi.virt
-        );
+        assert!(midi.virt.is_empty());
     }
 }

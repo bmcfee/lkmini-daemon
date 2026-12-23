@@ -24,7 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ALSA development libraries
+      - name: Install system development libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
@@ -41,13 +41,15 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run unit tests
-        run: cargo test --all-targets --locked
+      - name: Run unit & integration tests
+        run: cargo test --workspace --all-targets --locked
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Build release binaries
+        run: cargo build --workspace --release --locked
 
-      - name: Smoke-test CLI
-        run: ./target/release/lkmini-daemon --help
+      - name: Smoke-test CLIs
+        run: |
+          ./target/release/lkmini-daemon --help
+          ./target/release/lkmini-gui --help

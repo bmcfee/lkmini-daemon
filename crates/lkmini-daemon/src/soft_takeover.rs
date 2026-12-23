@@ -1,26 +1,13 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use crate::protocol::POT_COUNT;
+pub use lkmini_core::config::TakeoverMode;
+use lkmini_core::protocol::POT_COUNT;
 
 /// Tolerance for exact-match pickup comparison in normalized `[0.0, 1.0]` space.
 /// One MIDI step is `1.0 / 127.0 ≈ 0.00787`; `1e-4` safely matches quantized values
 /// without matching adjacent steps.
 const EXACT_MATCH_EPS: f32 = 1e-4;
-
-/// Configurable soft-takeover strategy for rotary pots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TakeoverMode {
-    /// Suppress output until the physical knob reaches or crosses `target_value`.
-    #[default]
-    Pickup,
-    /// Immediately emit hardware values without suppression.
-    PassThrough,
-    /// Smoothly interpolate from `target_value` toward endpoints until caught or at 0/127.
-    Scale,
-}
 
 /// Per-pot, per-bank soft-takeover state.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,7 +81,6 @@ impl PotState {
         }
 
         let Some(target) = self.target_value else {
-            // No prior target known — adopt immediately.
             self.last_hw_value = Some(hw);
             self.target_value = Some(curr);
             self.caught = true;
@@ -159,7 +145,6 @@ impl PotState {
         }
 
         let new_val = if curr > prev {
-            // Moving up: scale remaining distance toward 1.0.
             let rem_phys = 1.0 - prev;
             if rem_phys <= f32::EPSILON {
                 1.0
@@ -168,7 +153,6 @@ impl PotState {
                 (target + frac * (1.0 - target)).clamp(0.0, 1.0)
             }
         } else {
-            // Moving down: scale remaining distance toward 0.0.
             let rem_phys = prev;
             if rem_phys <= f32::EPSILON {
                 0.0
@@ -252,6 +236,11 @@ impl<K: Eq + Hash> SoftTakeoverEngine<K> {
         }
     }
 
+    /// Clear all per-bank states (e.g., on config hot-reload) while retaining `physical_hw`.
+    pub fn clear_banks(&mut self) {
+        self.states.clear();
+    }
+
     /// Inspect the `PotState` for `(bank, pot)`, if initialized.
     pub fn state(&self, bank: &K, pot: u8) -> Option<&PotState>
     where
@@ -272,21 +261,18 @@ mod tests {
 
     #[test]
     fn pickup_crossing_from_below() {
-        let mut pot = PotState::with_target(0.5); // ~63.5 / 127
+        let mut pot = PotState::with_target(0.5);
 
-        // Below target: suppressed
         assert_eq!(pot.process(20, TakeoverMode::Pickup), None);
         assert!(!pot.caught);
         assert_eq!(pot.process(60, TakeoverMode::Pickup), None);
         assert!(!pot.caught);
 
-        // Crosses above 0.5 at 64 (64/127 = 0.5039)
         let out = pot.process(64, TakeoverMode::Pickup);
         assert!(out.is_some());
         assert!((out.unwrap() - 64.0 / 127.0).abs() < 1e-6);
         assert!(pot.caught);
 
-        // Subsequent moves pass straight through
         let out2 = pot.process(70, TakeoverMode::Pickup);
         assert!((out2.unwrap() - 70.0 / 127.0).abs() < 1e-6);
     }
@@ -300,7 +286,6 @@ mod tests {
         assert_eq!(pot.process(70, TakeoverMode::Pickup), None);
         assert!(!pot.caught);
 
-        // Crosses below 0.5 at 63 (63/127 = 0.4961)
         let out = pot.process(63, TakeoverMode::Pickup);
         assert!(out.is_some());
         assert!((out.unwrap() - 63.0 / 127.0).abs() < 1e-6);
@@ -312,7 +297,6 @@ mod tests {
         let target = 64.0 / 127.0;
         let mut pot = PotState::with_target(target);
 
-        // First move lands directly on target -> immediately caught
         let out = pot.process(64, TakeoverMode::Pickup);
         assert!(out.is_some());
         assert!((out.unwrap() - target).abs() < 1e-6);
@@ -323,23 +307,19 @@ mod tests {
     fn target_update_decouples_pot() {
         let mut engine: SoftTakeoverEngine<&str> = SoftTakeoverEngine::new();
 
-        // Initially no target -> catches immediately
         assert!(engine
             .process_hw("vol", 0, 20, TakeoverMode::Pickup)
             .is_some());
         assert!(engine.state(&"vol", 0).unwrap().caught);
 
-        // External DAW OSC update moves target to 0.8 (~101.6)
         engine.update_target("vol", 0, 0.8);
         let st = engine.state(&"vol", 0).unwrap();
         assert!(!st.caught);
         assert!((st.target_value.unwrap() - 0.8).abs() < 1e-6);
 
-        // Small movement still far from 0.8 is suppressed
         assert_eq!(engine.process_hw("vol", 0, 30, TakeoverMode::Pickup), None);
         assert!(!engine.state(&"vol", 0).unwrap().caught);
 
-        // Crossing 0.8 catches
         let out = engine.process_hw("vol", 0, 105, TakeoverMode::Pickup);
         assert!(out.is_some());
         assert!(engine.state(&"vol", 0).unwrap().caught);
@@ -349,27 +329,22 @@ mod tests {
     fn bank_switching_prevents_jumps_and_false_crossings() {
         let mut engine: SoftTakeoverEngine<&str> = SoftTakeoverEngine::new();
 
-        // On bank A, set pot 0 to 20 (~0.157)
         assert!(engine
             .process_hw("A", 0, 20, TakeoverMode::Pickup)
             .is_some());
 
-        // Switch to bank B and turn physical pot 0 up to 100 (~0.787)
         engine.on_bank_switch(&"B");
         assert!(engine
             .process_hw("B", 0, 100, TakeoverMode::Pickup)
             .is_some());
 
-        // Switch back to bank A (whose target is 20/127, while physical pot is at 100)
         engine.on_bank_switch(&"A");
         assert!(!engine.state(&"A", 0).unwrap().caught);
         assert_eq!(engine.state(&"A", 0).unwrap().last_hw_value, Some(100));
 
-        // Nudging physical pot from 100 -> 102 must NOT falsely cross 20!
         assert_eq!(engine.process_hw("A", 0, 102, TakeoverMode::Pickup), None);
         assert!(!engine.state(&"A", 0).unwrap().caught);
 
-        // Turning down past 20 catches bank A smoothly
         assert_eq!(engine.process_hw("A", 0, 50, TakeoverMode::Pickup), None);
         let out = engine.process_hw("A", 0, 18, TakeoverMode::Pickup);
         assert!(out.is_some());
@@ -387,11 +362,9 @@ mod tests {
     #[test]
     fn scale_mode_interpolates_smoothly_to_endpoints() {
         let mut pot = PotState::with_target(0.8);
-        // Seed initial hardware position at 20
         assert_eq!(pot.process(20, TakeoverMode::Scale), None);
         assert!(!pot.caught);
 
-        // Move halfway from 20 toward 127 -> ~73
         let mid = pot.process(73, TakeoverMode::Scale).unwrap();
         assert!(
             mid > 0.8 && mid < 1.0,
@@ -399,7 +372,6 @@ mod tests {
         );
         assert!(!pot.caught);
 
-        // Reach top endpoint 127 -> reaches 1.0 and becomes caught
         let top = pot.process(127, TakeoverMode::Scale).unwrap();
         assert!((top - 1.0).abs() < 1e-5);
         assert!(pot.caught);

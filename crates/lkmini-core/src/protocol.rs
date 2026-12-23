@@ -91,7 +91,7 @@ pub const BTN_SHIFT: ButtonAddress = ButtonAddress {
 };
 
 /// A 0-indexed MIDI channel and CC pair identifying a control button on Port 2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ButtonAddress {
     /// 0-indexed MIDI channel (`0..=15`).
     pub channel: u8,
@@ -225,6 +225,23 @@ pub enum PotMode {
 }
 
 impl PotMode {
+    pub const ALL_DAW: [Self; 5] = [
+        Self::Device,
+        Self::Volume,
+        Self::Pan,
+        Self::SendA,
+        Self::SendB,
+    ];
+
+    pub const ALL: [Self; 6] = [
+        Self::Custom,
+        Self::Device,
+        Self::Volume,
+        Self::Pan,
+        Self::SendA,
+        Self::SendB,
+    ];
+
     pub fn from_byte(val: u8) -> Option<Self> {
         match val {
             0x00 => Some(Self::Custom),
@@ -234,6 +251,17 @@ impl PotMode {
             0x04 => Some(Self::SendA),
             0x05 => Some(Self::SendB),
             _ => None,
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom",
+            Self::Volume => "Volume",
+            Self::Device => "Device",
+            Self::Pan => "Pan",
+            Self::SendA => "Send A",
+            Self::SendB => "Send B",
         }
     }
 }
@@ -341,6 +369,17 @@ pub const fn pot_to_cc(pot: u8) -> Option<u8> {
     }
 }
 
+/// Format a MIDI note number (`0..=127`) as a standard pitch name (e.g., `36` -> `"C2"`, `60` -> `"C4"`).
+pub fn midi_note_name(note: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let n = note.min(127);
+    let pitch = NAMES[usize::from(n % 12)];
+    let octave = i16::from(n / 12) - 1;
+    format!("{pitch}{octave}")
+}
+
 /// Encode a Session pad RGB LED message: `[0x90 | mode, note, color & 0x7F]`.
 #[inline]
 pub const fn encode_pad_led(pad: u8, mode: LedMode, color: u8) -> Option<[u8; 3]> {
@@ -362,6 +401,15 @@ pub const fn encode_button_led(addr: ButtonAddress, mode: LedMode, color: u8) ->
         addr.channel & 0x0F
     };
     [0xB0 | ch, addr.cc & 0x7F, color & 0x7F]
+}
+
+/// Encode any `LedTarget` update into its 3-byte MIDI message.
+#[inline]
+pub const fn encode_led_target(target: LedTarget, mode: LedMode, color: u8) -> Option<[u8; 3]> {
+    match target {
+        LedTarget::Pad(pad) => encode_pad_led(pad, mode, color),
+        LedTarget::Button(addr) => Some(encode_button_led(addr, mode, color)),
+    }
 }
 
 /// Returns `true` if `msg` is a 1-byte MIDI realtime clock/transport message (`0xF8`, `0xFA`, `0xFB`, `0xFC`).
@@ -478,14 +526,15 @@ pub fn decode_daw_message(msg: &[u8], buttons: &ButtonMap) -> DawMessage {
 }
 
 /// Target for an LED state update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum LedTarget {
     Pad(u8),
     Button(ButtonAddress),
 }
 
 /// Mode + palette index (`0..=127`) for an LED.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LedState {
     pub mode: LedMode,
     pub color: u8,
@@ -570,6 +619,17 @@ impl LedCache {
         }
     }
 
+    /// Snapshot of all 16 pad LED states as `(LedMode, color)` pairs (defaulting uncached pads to off).
+    pub fn pad_snapshot(&self) -> [(LedMode, u8); PAD_COUNT] {
+        let mut out = [(LedMode::Solid, 0u8); PAD_COUNT];
+        for (dst, slot) in out.iter_mut().zip(self.pads.iter()) {
+            if let Some(st) = slot {
+                *dst = (st.mode, st.color);
+            }
+        }
+        out
+    }
+
     /// Invoke `f` with the encoded MIDI message for every cached LED (zero allocation).
     pub fn for_each_flush(&self, mut f: impl FnMut([u8; 3])) {
         for (idx, slot) in self.pads.iter().enumerate() {
@@ -650,7 +710,6 @@ mod tests {
             assert_eq!(note_to_session_pad(note), Some(pad));
         }
 
-        // Out-of-range indices and notes
         assert_eq!(session_pad_to_note(16), None);
         assert_eq!(session_pad_to_note(255), None);
         for note in 0..=127u8 {
@@ -660,8 +719,16 @@ mod tests {
     }
 
     #[test]
+    fn note_names_match_standard_convention() {
+        assert_eq!(midi_note_name(0), "C-1");
+        assert_eq!(midi_note_name(36), "C2");
+        assert_eq!(midi_note_name(60), "C4");
+        assert_eq!(midi_note_name(69), "A4");
+        assert_eq!(midi_note_name(127), "G9");
+    }
+
+    #[test]
     fn led_channel_encoding() {
-        // Pad 0 -> note 0x60 (96)
         assert_eq!(
             encode_pad_led(0, LedMode::Solid, 21),
             Some([0x90, 0x60, 21])
@@ -674,14 +741,12 @@ mod tests {
             encode_pad_led(0, LedMode::Pulsing, 45),
             Some([0x92, 0x60, 45])
         );
-        // Pad 15 -> note 0x77 (119), high bit of color masked
         assert_eq!(
             encode_pad_led(15, LedMode::Solid, 0xFF),
             Some([0x90, 0x77, 0x7F])
         );
         assert_eq!(encode_pad_led(16, LedMode::Solid, 5), None);
 
-        // Ch 1 button supports Solid/Flashing/Pulsing on Ch 1/2/3
         assert_eq!(
             encode_button_led(BTN_SCENE_LAUNCH, LedMode::Solid, 21),
             [0xB0, 104, 21]
@@ -694,7 +759,6 @@ mod tests {
             encode_button_led(BTN_STOP_SOLO_MUTE, LedMode::Pulsing, 5),
             [0xB2, 105, 5]
         );
-        // Ch 16 button writes on Ch 16
         assert_eq!(
             encode_button_led(BTN_PLAY, LedMode::Solid, 127),
             [0xBF, 115, 127]
@@ -705,23 +769,17 @@ mod tests {
     fn led_cache_diffing_and_flush() {
         let mut cache = LedCache::new();
 
-        // First set emits MIDI bytes
         assert_eq!(cache.set_pad(0, LedMode::Solid, 21), Some([0x90, 0x60, 21]));
-        // Identical write is suppressed
         assert_eq!(cache.set_pad(0, LedMode::Solid, 21), None);
-        // Changing mode emits
         assert_eq!(
             cache.set_pad(0, LedMode::Flashing, 21),
             Some([0x91, 0x60, 21])
         );
-        // Identical flashing write is suppressed
         assert_eq!(cache.set_pad(0, LedMode::Flashing, 21), None);
-        // Changing color emits
         assert_eq!(
             cache.set_pad(0, LedMode::Flashing, 5),
             Some([0x91, 0x60, 5])
         );
-        // Another pad and a button
         assert_eq!(
             cache.set_pad(8, LedMode::Pulsing, 45),
             Some([0x92, 0x70, 45])
@@ -732,7 +790,6 @@ mod tests {
         );
         assert_eq!(cache.set_button(BTN_SCENE_LAUNCH, LedMode::Solid, 13), None);
 
-        // flush_all replays every cached entry in deterministic order
         assert_eq!(
             cache.flush_all(),
             vec![[0x91, 0x60, 5], [0x92, 0x70, 45], [0xB0, 104, 13]]
@@ -784,7 +841,6 @@ mod tests {
             }
         );
 
-        // Override Play to Ch 1 CC 50
         map.set(ControlButton::Play, ButtonAddress { channel: 0, cc: 50 });
         assert_eq!(
             decode_daw_message(&[0xBF, 115, 127], &map),

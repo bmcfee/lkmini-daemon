@@ -1,5 +1,15 @@
 use clap::Parser;
 use crossbeam_channel::Sender;
+use lkmini_core::config::{default_config_path, Config, MidiConfig};
+use lkmini_core::error::Result;
+use lkmini_core::ipc::default_socket_path;
+use lkmini_core::protocol::{
+    decode_daw_message, encode_pad_layout, ButtonMap, PadLayout, DAW_MODE_ENTER,
+};
+use lkmini_daemon::ipc_server::start_ipc_server;
+use lkmini_daemon::midi::{list_ports, start_midi_subsystem, try_connect_hardware};
+use lkmini_daemon::osc::{start_osc_bridge, NoopOscSink, OscSink};
+use lkmini_daemon::router::{Event, Router};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use std::io::Write;
@@ -11,16 +21,7 @@ use std::thread::{self, JoinHandle};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-use lkmini_daemon::config::{default_config_path, Config, MidiConfig};
-use lkmini_daemon::error::Result;
-use lkmini_daemon::midi::{list_ports, start_midi_subsystem, try_connect_hardware};
-use lkmini_daemon::osc::{start_osc_bridge, NoopOscSink, OscSink};
-use lkmini_daemon::protocol::{
-    decode_daw_message, encode_pad_layout, ButtonMap, PadLayout, DAW_MODE_ENTER,
-};
-use lkmini_daemon::router::{Event, Router};
-
-/// Standalone Linux MIDI/OSC daemon for the Novation Launchkey Mini MK3.
+/// Standalone headless Linux MIDI/OSC daemon for the Novation Launchkey Mini MK3.
 #[derive(Debug, Parser)]
 #[command(name = "lkmini-daemon", version, about)]
 struct Cli {
@@ -35,6 +36,14 @@ struct Cli {
     /// Override hardware Port 2 ALSA port substring match.
     #[arg(long, value_name = "MATCH")]
     port: Option<String>,
+
+    /// Path to Unix domain socket for `lkmini-gui` IPC (default: $XDG_RUNTIME_DIR/lkmini-daemon.sock).
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Disable the Unix domain socket IPC server.
+    #[arg(long)]
+    no_ipc: bool,
 
     /// Print all ALSA MIDI input/output port names and exit.
     #[arg(long)]
@@ -91,6 +100,16 @@ fn run(cli: Cli) -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let _signal_guard = spawn_signal_handler(event_tx.clone(), Arc::clone(&shutdown))?;
 
+    let (ipc_broadcaster, _ipc_guard) = if cli.no_ipc {
+        info!("IPC Unix socket server disabled (--no-ipc)");
+        (None, None)
+    } else {
+        let sock_path = cli.socket.unwrap_or_else(default_socket_path);
+        let (broadcaster, guard) =
+            start_ipc_server(sock_path, event_tx.clone(), Arc::clone(&shutdown))?;
+        (Some(broadcaster), Some(guard))
+    };
+
     let (mut midi_sink, _midi_guard) =
         start_midi_subsystem(&config.midi, cli.port, event_tx.clone())?;
 
@@ -108,11 +127,11 @@ fn run(cli: Cli) -> Result<()> {
         (Box::new(NoopOscSink), None)
     };
 
-    let mut router = Router::new(config, &initial_profile)?;
+    let mut router =
+        Router::new(config, &initial_profile)?.with_ipc(ipc_broadcaster, Some(config_path));
     info!("lkmini-daemon running (press Ctrl+C to exit)");
     router.run(&event_rx, &mut midi_sink, osc_sink.as_mut());
 
-    // Explicitly transmit DAW mode exit (also enforced by HardwareOut::Drop).
     midi_sink.exit_daw_mode();
     shutdown.store(true, Ordering::SeqCst);
     info!("lkmini-daemon exited cleanly");
@@ -134,7 +153,6 @@ fn cmd_list_ports() -> Result<()> {
 }
 
 fn cmd_dump_daw(cli: &Cli) -> Result<()> {
-    // Load button overrides & port matching from config if available.
     let (midi_cfg, button_map) = if let Some(path) = &cli.config {
         let cfg = Config::load(path)?;
         let map = cfg.build_button_map();

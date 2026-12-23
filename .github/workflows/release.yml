@@ -47,7 +47,7 @@ jobs:
           fi
           echo "version=${RAW_VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Install ALSA development libraries
+      - name: Install system development libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config dpkg-dev
@@ -59,10 +59,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --all-targets --locked
+        run: cargo test --workspace --all-targets --locked
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Build release binaries
+        run: cargo build --workspace --release --locked
 
       - name: Package tarball and Debian package
         shell: bash
@@ -78,7 +78,8 @@ jobs:
           STAGE="lkmini-daemon-${VERSION}-${TARGET}"
           mkdir -p "${STAGE}/bin" "${STAGE}/examples" "${STAGE}/contrib"
           cp target/release/lkmini-daemon "${STAGE}/bin/lkmini-daemon"
-          strip "${STAGE}/bin/lkmini-daemon"
+          cp target/release/lkmini-gui "${STAGE}/bin/lkmini-gui"
+          strip "${STAGE}/bin/lkmini-daemon" "${STAGE}/bin/lkmini-gui"
           cp README.md "${STAGE}/"
           cp examples/*.toml "${STAGE}/examples/"
           cp contrib/lkmini-daemon.service "${STAGE}/contrib/"
@@ -93,6 +94,7 @@ jobs:
             "${DEB_ROOT}/usr/share/doc/lkmini-daemon/examples"
 
           install -m 0755 "${STAGE}/bin/lkmini-daemon" "${DEB_ROOT}/usr/bin/lkmini-daemon"
+          install -m 0755 "${STAGE}/bin/lkmini-gui" "${DEB_ROOT}/usr/bin/lkmini-gui"
           sed 's|%h/.cargo/bin/lkmini-daemon|/usr/bin/lkmini-daemon|g' \
             contrib/lkmini-daemon.service \
             > "${DEB_ROOT}/usr/lib/systemd/user/lkmini-daemon.service"
@@ -108,10 +110,10 @@ jobs:
           Architecture: ${DEB_ARCH}
           Depends: libasound2t64 | libasound2
           Maintainer: lkmini-daemon contributors
-          Description: Standalone Linux MIDI/OSC daemon for Novation Launchkey Mini MK3
+          Description: Standalone Linux MIDI/OSC daemon and GUI for Novation Launchkey Mini MK3
            Binds exclusively to Launchkey Mini MK3 Port 2 (DAW), exposing ALSA
-           virtual MIDI ports and a bidirectional UDP OSC bridge with soft takeover,
-           LED caching, and hotplug recovery.
+           virtual MIDI ports, a bidirectional UDP OSC bridge with soft takeover,
+           LED caching, hotplug recovery, and an egui visual editor and live HUD.
           EOF
 
           dpkg-deb --root-owner-group --build "${DEB_ROOT}" \

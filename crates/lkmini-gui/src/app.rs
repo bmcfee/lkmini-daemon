@@ -1,0 +1,434 @@
+use eframe::egui::{self, Color32, RichText, Vec2};
+use lkmini_core::config::{PadBankConfig, ProfileConfig};
+use lkmini_core::ipc::GuiToDaemon;
+use lkmini_core::protocol::PotMode;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::client::IpcClient;
+use crate::inspector::{show_inspector, show_settings_dialog};
+use crate::mockup::show_hardware_mockup;
+use crate::state::GuiState;
+
+pub const FULL_WINDOW_SIZE: [f32; 2] = [1180.0, 560.0];
+pub const HUD_WINDOW_SIZE: [f32; 2] = [840.0, 355.0];
+
+pub struct LkminiGuiApp {
+    state: GuiState,
+    client: IpcClient,
+    last_hud_mode: bool,
+}
+
+impl LkminiGuiApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config_path: PathBuf,
+        socket_path: PathBuf,
+        hud_mode: bool,
+    ) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let state = GuiState::new_offline(config_path, hud_mode);
+        let client = IpcClient::start(socket_path, Some(cc.egui_ctx.clone()));
+        Self {
+            state,
+            client,
+            last_hud_mode: hud_mode,
+        }
+    }
+
+    fn sync_hud_viewport(&mut self, ctx: &egui::Context) {
+        if self.state.hud_mode != self.last_hud_mode {
+            self.last_hud_mode = self.state.hud_mode;
+            let size = if self.state.hud_mode {
+                Vec2::from(HUD_WINDOW_SIZE)
+            } else {
+                Vec2::from(FULL_WINDOW_SIZE)
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+    }
+
+    fn apply_or_save(&mut self, persist: bool) {
+        if let Err(err) = self.state.draft_config.validate() {
+            self.state.status_banner = Some((format!("Validation error: {err}"), true));
+            return;
+        }
+        if self.state.daemon_connected {
+            self.client.send(GuiToDaemon::ApplyConfig {
+                config: Box::new(self.state.draft_config.clone()),
+                persist,
+            });
+        } else if persist {
+            if let Err(err) = self.state.save_offline() {
+                self.state.status_banner = Some((format!("Save failed: {err}"), true));
+            }
+        } else {
+            self.state.status_banner = Some((
+                "Daemon offline — use Save to write config.toml directly".to_string(),
+                false,
+            ));
+        }
+    }
+
+    fn show_top_toolbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
+            if self.state.hud_mode {
+                self.show_hud_toolbar(ui);
+                return;
+            }
+
+            // Row 1: Status badges + Profile management + Toggles + Apply/Save/Revert
+            ui.horizontal_wrapped(|ui| {
+                status_badge(
+                    ui,
+                    if self.state.daemon_connected {
+                        "Daemon: Connected"
+                    } else {
+                        "Daemon: Offline"
+                    },
+                    self.state.daemon_connected,
+                );
+                status_badge(
+                    ui,
+                    if self.state.device_connected {
+                        "Launchkey: Connected"
+                    } else {
+                        "Launchkey: Disconnected"
+                    },
+                    self.state.device_connected,
+                );
+
+                ui.separator();
+
+                // Profile selector + New / Duplicate / Delete
+                let profile_names: Vec<String> =
+                    self.state.draft_config.profiles.keys().cloned().collect();
+                let prev_profile = self.state.active_profile.clone();
+                egui::ComboBox::from_id_salt("profile_select")
+                    .selected_text(format!("Profile: {}", self.state.active_profile))
+                    .show_ui(ui, |ui| {
+                        for name in &profile_names {
+                            ui.selectable_value(&mut self.state.active_profile, name.clone(), name);
+                        }
+                    });
+                if self.state.active_profile != prev_profile {
+                    self.state.ensure_valid_selection();
+                    if self.state.daemon_connected {
+                        self.client.send(GuiToDaemon::SelectProfile(
+                            self.state.active_profile.clone(),
+                        ));
+                    } else {
+                        self.state.refresh_offline_leds();
+                    }
+                }
+
+                if ui.small_button("+").on_hover_text("New Profile").clicked() {
+                    let name = unique_name("profile", &profile_names);
+                    self.state.draft_config.profiles.insert(
+                        name.clone(),
+                        ProfileConfig {
+                            default_bank: Some("bank_1".to_string()),
+                            default_pot_mode: PotMode::Device,
+                            banks: vec![PadBankConfig {
+                                name: "bank_1".to_string(),
+                                pads: Vec::new(),
+                            }],
+                            pot_banks: Vec::new(),
+                            buttons: BTreeMap::new(),
+                        },
+                    );
+                    self.state.active_profile = name;
+                    self.state.ensure_valid_selection();
+                    self.state.refresh_offline_leds();
+                }
+                if ui
+                    .small_button("Dup")
+                    .on_hover_text("Duplicate Active Profile")
+                    .clicked()
+                {
+                    if let Some(clone) = self.state.active_profile_ref().cloned() {
+                        let name = unique_name(&self.state.active_profile, &profile_names);
+                        self.state.draft_config.profiles.insert(name.clone(), clone);
+                        self.state.active_profile = name;
+                    }
+                }
+                if profile_names.len() > 1
+                    && ui
+                        .small_button("Del")
+                        .on_hover_text("Delete Active Profile")
+                        .clicked()
+                {
+                    let doomed = self.state.active_profile.clone();
+                    self.state.draft_config.profiles.remove(&doomed);
+                    if self.state.draft_config.default_profile.as_deref() == Some(doomed.as_str()) {
+                        self.state.draft_config.default_profile =
+                            self.state.draft_config.profiles.keys().next().cloned();
+                    }
+                    self.state.ensure_valid_selection();
+                    self.state.refresh_offline_leds();
+                }
+
+                ui.separator();
+
+                ui.toggle_value(&mut self.state.follow_hardware, "Follow HW")
+                    .on_hover_text("Auto-select pads and pots as you touch physical hardware");
+                ui.toggle_value(&mut self.state.hud_mode, "HUD Mode")
+                    .on_hover_text("Compact live legend without Inspector");
+                if ui.button("Settings").clicked() {
+                    self.state.show_settings = true;
+                }
+
+                ui.separator();
+
+                let dirty = self.state.is_dirty();
+                if dirty {
+                    ui.label(
+                        RichText::new("● Unsaved")
+                            .color(Color32::from_rgb(245, 185, 55))
+                            .strong(),
+                    );
+                }
+                if ui
+                    .add_enabled(self.state.daemon_connected, egui::Button::new("Apply"))
+                    .on_hover_text("Push config live to daemon without writing disk")
+                    .clicked()
+                {
+                    self.apply_or_save(false);
+                }
+                if ui
+                    .button("Save")
+                    .on_hover_text("Apply and atomically persist config.toml")
+                    .clicked()
+                {
+                    self.apply_or_save(true);
+                }
+                if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
+                    self.state.revert();
+                }
+            });
+
+            ui.separator();
+
+            // Row 2: Pad Bank tabs + Bank management + Pot Mode selector
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Banks:").strong());
+                let bank_names: Vec<String> = self
+                    .state
+                    .active_profile_ref()
+                    .map(|p| p.banks.iter().map(|b| b.name.clone()).collect())
+                    .unwrap_or_default();
+
+                for name in &bank_names {
+                    let selected = self.state.active_bank == *name;
+                    if ui.selectable_label(selected, name).clicked() && !selected {
+                        self.state.active_bank = name.clone();
+                        if self.state.daemon_connected {
+                            self.client.send(GuiToDaemon::SelectBank(name.clone()));
+                        } else {
+                            self.state.refresh_offline_leds();
+                        }
+                    }
+                }
+
+                if ui.small_button("+").on_hover_text("Add Pad Bank").clicked() {
+                    let name = unique_name("bank", &bank_names);
+                    if let Some(profile) = self.state.active_profile_mut() {
+                        profile.banks.push(PadBankConfig {
+                            name: name.clone(),
+                            pads: Vec::new(),
+                        });
+                    }
+                    self.state.active_bank = name;
+                    self.state.refresh_offline_leds();
+                }
+
+                if let Some(mut buf) = self.state.rename_bank_buf.take() {
+                    let resp = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(100.0));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.small_button("OK").clicked() || enter {
+                        let trimmed = buf.trim().to_string();
+                        if !trimmed.is_empty() && !bank_names.contains(&trimmed) {
+                            let old = self.state.active_bank.clone();
+                            rename_bank_in_profile(&mut self.state, &old, &trimmed);
+                        }
+                    } else if !ui.small_button("Cancel").clicked() {
+                        self.state.rename_bank_buf = Some(buf);
+                    }
+                } else if ui
+                    .small_button("Rename")
+                    .on_hover_text("Rename Active Bank")
+                    .clicked()
+                {
+                    self.state.rename_bank_buf = Some(self.state.active_bank.clone());
+                }
+
+                if bank_names.len() > 1
+                    && ui
+                        .small_button("Del")
+                        .on_hover_text("Delete Active Bank")
+                        .clicked()
+                {
+                    let doomed = self.state.active_bank.clone();
+                    if let Some(profile) = self.state.active_profile_mut() {
+                        profile.banks.retain(|b| b.name != doomed);
+                        if profile.default_bank.as_deref() == Some(doomed.as_str()) {
+                            profile.default_bank = profile.banks.first().map(|b| b.name.clone());
+                        }
+                        for pb in &mut profile.pot_banks {
+                            if pb.pad_bank.as_deref() == Some(doomed.as_str()) {
+                                pb.pad_bank = None;
+                            }
+                        }
+                    }
+                    self.state.ensure_valid_selection();
+                    self.state.refresh_offline_leds();
+                }
+
+                ui.separator();
+
+                ui.label(RichText::new("Pot Mode:").strong());
+                for mode in PotMode::ALL_DAW {
+                    let selected = self.state.active_pot_mode == mode;
+                    if ui
+                        .selectable_label(selected, mode.display_label())
+                        .clicked()
+                        && !selected
+                    {
+                        self.state.active_pot_mode = mode;
+                        if self.state.daemon_connected {
+                            self.client.send(GuiToDaemon::SelectPotMode(mode));
+                        }
+                    }
+                }
+            });
+
+            if let Some((ref msg, is_err)) = self.state.status_banner {
+                ui.horizontal(|ui| {
+                    let color = if is_err {
+                        Color32::from_rgb(255, 110, 110)
+                    } else {
+                        Color32::from_rgb(150, 210, 170)
+                    };
+                    ui.label(RichText::new(msg).color(color).small());
+                });
+            }
+        });
+    }
+
+    fn show_hud_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            status_badge(
+                ui,
+                if self.state.daemon_connected {
+                    "Live"
+                } else {
+                    "Offline"
+                },
+                self.state.daemon_connected,
+            );
+            status_badge(
+                ui,
+                if self.state.device_connected {
+                    "MK3"
+                } else {
+                    "No HW"
+                },
+                self.state.device_connected,
+            );
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "{}  /  Bank: {}  /  Pots: {}",
+                    self.state.active_profile,
+                    self.state.active_bank,
+                    self.state.active_pot_mode.display_label()
+                ))
+                .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.toggle_value(&mut self.state.hud_mode, "HUD");
+            });
+        });
+    }
+}
+
+impl eframe::App for LkminiGuiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for evt in self.client.drain_events() {
+            self.state.apply_client_event(evt);
+        }
+
+        self.sync_hud_viewport(ctx);
+        self.show_top_toolbar(ctx);
+
+        if !self.state.hud_mode {
+            egui::SidePanel::right("control_inspector")
+                .resizable(true)
+                .default_width(340.0)
+                .min_width(280.0)
+                .show(ctx, |ui| {
+                    show_inspector(ui, &mut self.state, &self.client);
+                });
+            show_settings_dialog(ctx, &mut self.state);
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            show_hardware_mockup(ui, &mut self.state, &self.client);
+        });
+    }
+}
+
+fn status_badge(ui: &mut egui::Ui, label: &str, ok: bool) {
+    let color = if ok {
+        Color32::from_rgb(70, 215, 115)
+    } else {
+        Color32::from_rgb(220, 120, 75)
+    };
+    ui.label(RichText::new(format!("● {label}")).color(color).strong());
+}
+
+fn unique_name(prefix: &str, existing: &[String]) -> String {
+    for i in 1..1000 {
+        let candidate = format!("{prefix}_{i}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{prefix}_new")
+}
+
+fn rename_bank_in_profile(state: &mut GuiState, old_name: &str, new_name: &str) {
+    if let Some(profile) = state.active_profile_mut() {
+        for bank in &mut profile.banks {
+            if bank.name == old_name {
+                bank.name = new_name.to_string();
+            }
+            for pad in &mut bank.pads {
+                if let lkmini_core::config::PadAction::BankSelect { target_bank, .. } =
+                    &mut pad.action
+                {
+                    if target_bank == old_name {
+                        *target_bank = new_name.to_string();
+                    }
+                }
+            }
+        }
+        if profile.default_bank.as_deref() == Some(old_name) {
+            profile.default_bank = Some(new_name.to_string());
+        }
+        for pb in &mut profile.pot_banks {
+            if pb.pad_bank.as_deref() == Some(old_name) {
+                pb.pad_bank = Some(new_name.to_string());
+            }
+        }
+        for entry in profile.buttons.values_mut() {
+            if let lkmini_core::config::ButtonAction::BankSelect { target_bank } = &mut entry.action
+            {
+                if target_bank == old_name {
+                    *target_bank = new_name.to_string();
+                }
+            }
+        }
+    }
+    state.active_bank = new_name.to_string();
+}

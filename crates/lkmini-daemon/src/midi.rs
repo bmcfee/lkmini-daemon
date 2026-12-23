@@ -1,4 +1,7 @@
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use lkmini_core::config::MidiConfig;
+use lkmini_core::error::{DaemonError, Result};
+use lkmini_core::protocol::{DAW_MODE_ENTER, DAW_MODE_EXIT};
 use midir::os::unix::{VirtualInput, VirtualOutput};
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use std::sync::{Arc, Mutex};
@@ -6,9 +9,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracing::{debug, info, trace, warn};
 
-use crate::config::MidiConfig;
-use crate::error::{DaemonError, Result};
-use crate::protocol::{DAW_MODE_ENTER, DAW_MODE_EXIT};
 use crate::router::Event;
 
 /// Trait abstraction for outbound MIDI messages so the router can be unit-tested without ALSA.
@@ -33,15 +33,6 @@ pub fn list_ports() -> Result<(Vec<String>, Vec<String>)> {
 }
 
 /// Pure port-selection algorithm for Launchkey Mini MK3 Port 2.
-///
-/// Guarantees that Port 1 (`Launchkey Mini MK3 MIDI`) is never selected:
-/// 1. Excludes our own virtual ports (`ignore_names`).
-/// 2. If `override_match` is set, picks the first port containing that substring (case-insensitive).
-/// 3. Otherwise, picks the first port containing every string in `match_terms` (e.g.,
-///    `["Launchkey Mini MK3", "DAW"]`).
-/// 4. Fallback for ALSA naming schemes that expose `"Launchkey Mini MK3 MIDI 1"` and
-///    `"Launchkey Mini MK3 MIDI 2"` without `"DAW"`: selects the **second** port matching
-///    `match_terms[0]` (Port 2), never Port 1.
 pub fn find_hardware_port_index(
     port_names: &[String],
     override_match: Option<&str>,
@@ -74,7 +65,6 @@ pub fn find_hardware_port_index(
 
     let lower_terms: Vec<String> = match_terms.iter().map(|t| t.to_ascii_lowercase()).collect();
 
-    // Primary match: contains all terms (e.g., "Launchkey Mini MK3" + "DAW").
     if let Some((idx, _)) = candidates
         .iter()
         .find(|(_, lower)| lower_terms.iter().all(|t| lower.contains(t)))
@@ -82,7 +72,6 @@ pub fn find_hardware_port_index(
         return Some(*idx);
     }
 
-    // Fallback: second matching port for the primary device name (Port 2), never Port 1.
     let device_term = &lower_terms[0];
     let device_matches: Vec<usize> = candidates
         .iter()
@@ -173,7 +162,6 @@ impl MidiSink for AlsaMidiSink {
         if let Some(ref mut hw) = *guard {
             if let Err(err) = hw.send(msg) {
                 warn!(error = %err, "hardware MIDI write failed; marking disconnected");
-                // Mark exited so Drop doesn't attempt another failing write on a dead port.
                 hw.daw_mode_exited = true;
                 *guard = None;
                 return Err(err);
@@ -206,16 +194,12 @@ impl Drop for MidiGuard {
             let _ = handle.join();
         }
         if let Ok(mut guard) = self.hardware_out.lock() {
-            // Dropping HardwareOut sends DAW_MODE_EXIT if not already sent.
             *guard = None;
         }
     }
 }
 
-/// Start the ALSA MIDI subsystem:
-/// - Creates persistent virtual output (`lkmini-daemon Out`) and virtual input (`lkmini-daemon Clock/In`).
-/// - Spawns a hotplug monitor thread that auto-discovers and connects Launchkey Mini MK3 Port 2,
-///   emitting `Event::DeviceConnected` / `Event::DeviceDisconnected` on state transitions.
+/// Start the ALSA MIDI subsystem.
 pub fn start_midi_subsystem(
     cfg: &MidiConfig,
     cli_port_override: Option<String>,
@@ -303,8 +287,6 @@ fn run_hotplug_monitor(
     let mut hw_in_conn: Option<(MidiInputConnection<()>, String)> = None;
     let mut logged_waiting = false;
 
-    // Keep persistent ALSA probe clients so periodic hotplug checks do not churn
-    // ALSA sequencer client start/exit events across PipeWire/JACK/DAWs.
     let probe_in = match MidiInput::new("lkmini-daemon-probe-in") {
         Ok(p) => p,
         Err(err) => {
@@ -331,7 +313,6 @@ fn run_hotplug_monitor(
         let out_names = port_names_out(&probe_out);
 
         if let Some((_, ref in_name)) = hw_in_conn {
-            // Connected: verify both ports remain present in ALSA and output hasn't dropped.
             let out_name = hardware_out
                 .lock()
                 .ok()
@@ -353,7 +334,6 @@ fn run_hotplug_monitor(
                 let _ = event_tx.send(Event::DeviceDisconnected);
             }
         } else {
-            // Disconnected: probe with persistent clients before opening connection clients.
             let found_in = find_hardware_port_index(
                 &in_names,
                 port_override,
@@ -370,9 +350,10 @@ fn run_hotplug_monitor(
             if found_in.is_some() && found_out.is_some() {
                 match try_connect_hardware(cfg, port_override, event_tx.clone()) {
                     Ok((in_conn, hw_out, in_name)) => {
+                        let port_label = hw_out.port_name().to_string();
                         info!(
                             in_port = %in_name,
-                            out_port = %hw_out.port_name(),
+                            out_port = %port_label,
                             "connected to Launchkey Mini MK3 Port 2"
                         );
                         if let Ok(mut g) = hardware_out.lock() {
@@ -380,7 +361,9 @@ fn run_hotplug_monitor(
                         }
                         hw_in_conn = Some((in_conn, in_name));
                         logged_waiting = false;
-                        let _ = event_tx.send(Event::DeviceConnected);
+                        let _ = event_tx.send(Event::DeviceConnected {
+                            port_name: Some(port_label),
+                        });
                     }
                     Err(DaemonError::PortNotFound(_)) => {
                         if !logged_waiting {
@@ -509,7 +492,6 @@ mod tests {
         let terms = vec!["Launchkey Mini MK3".to_string(), "DAW".to_string()];
         assert_eq!(find_hardware_port_index(&ports, None, &terms, &[]), Some(1));
 
-        // If only Port 1 is present, must NOT bind to Port 1!
         let only_port1 = vec!["Launchkey Mini MK3:Launchkey Mini MK3 MIDI 1 20:0".to_string()];
         assert_eq!(
             find_hardware_port_index(&only_port1, None, &terms, &[]),

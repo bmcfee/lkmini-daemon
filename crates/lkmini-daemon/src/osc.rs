@@ -1,4 +1,6 @@
 use crossbeam_channel::Sender;
+use lkmini_core::config::OscConfig;
+use lkmini_core::error::{DaemonError, Result};
 use rosc::{OscMessage, OscPacket};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
@@ -8,8 +10,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracing::{debug, trace, warn};
 
-use crate::config::OscConfig;
-use crate::error::{DaemonError, Result};
 use crate::router::Event;
 
 /// Trait abstraction for outbound OSC messages so the router can be unit-tested without UDP sockets.
@@ -163,7 +163,6 @@ mod tests {
 
     #[test]
     fn udp_osc_roundtrip() {
-        // Bind an ephemeral local port to discover an available port, then test start_osc_bridge.
         let probe = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = probe.local_addr().unwrap().port();
         drop(probe);

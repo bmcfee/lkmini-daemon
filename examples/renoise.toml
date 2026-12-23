@@ -38,6 +38,7 @@ default_pot_mode = "device"
 
 # --- Transport & Navigation Buttons (GlobalOscActions.lua) --------------------
 [profiles.renoise.buttons.play]
+label = "Start"
 type = "osc"
 address = "/renoise/transport/start"
 mode = "momentary"
@@ -45,6 +46,7 @@ color_idle = "dim_green"
 color_active = "green"
 
 [profiles.renoise.buttons.record]
+label = "Edit Mode"
 type = "osc"
 address = "/renoise/song/edit_mode"
 args = [true]
@@ -56,6 +58,7 @@ color_active = "red"
 led_mode_active = "pulsing"
 
 [profiles.renoise.buttons.scene_launch]
+label = "Continue"
 type = "osc"
 address = "/renoise/transport/continue"
 mode = "momentary"
@@ -63,6 +66,7 @@ color_idle = "dim_white"
 color_active = "green"
 
 [profiles.renoise.buttons.stop_solo_mute]
+label = "Stop"
 type = "osc"
 address = "/renoise/transport/stop"
 mode = "momentary"
@@ -70,167 +74,185 @@ color_idle = "dim_white"
 color_active = "amber"
 
 [profiles.renoise.buttons.track_left]
+label = "Prev Bank"
 type = "prev_bank"
 
 [profiles.renoise.buttons.track_right]
+label = "Next Bank"
 type = "next_bank"
 
 [profiles.renoise.buttons.shift_scene_up]
+label = "Block Back"
 type = "osc"
 address = "/renoise/transport/loop/block_move_backwards"
 mode = "momentary"
 
 [profiles.renoise.buttons.shift_scene_down]
+label = "Block Fwd"
 type = "osc"
 address = "/renoise/transport/loop/block_move_forwards"
 mode = "momentary"
 
 # --- Bank 1: Low-Latency Instrument / Sample Slice Triggering (MIDI Ch 1) -----
-# Maps pads 0..15 chromatically from C-4 (MIDI 48) through D#5 (MIDI 63) for
-# zero-latency Renoise sample slice & drum kit triggering via ALSA virtual MIDI.
 [[profiles.renoise.banks]]
 name = "slices"
 
 [[profiles.renoise.banks.pads]]
 pad = 8
+label = "Slice 1"
 type = "note"
 channel = 1
-note = 48 # C-4 (Slice 1)
+note = 48
 velocity_mode = "passthrough"
 color_idle = "cyan"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 9
+label = "Slice 2"
 type = "note"
 channel = 1
-note = 49 # C#4 (Slice 2)
+note = 49
 velocity_mode = "passthrough"
 color_idle = "cyan"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 10
+label = "Slice 3"
 type = "note"
 channel = 1
-note = 50 # D-4 (Slice 3)
+note = 50
 velocity_mode = "passthrough"
 color_idle = "cyan"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 11
+label = "Slice 4"
 type = "note"
 channel = 1
-note = 51 # D#4 (Slice 4)
+note = 51
 velocity_mode = "passthrough"
 color_idle = "cyan"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 12
+label = "Slice 5"
 type = "note"
 channel = 1
-note = 52 # E-4 (Slice 5)
+note = 52
 velocity_mode = "passthrough"
 color_idle = "blue"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 13
+label = "Slice 6"
 type = "note"
 channel = 1
-note = 53 # F-4 (Slice 6)
+note = 53
 velocity_mode = "passthrough"
 color_idle = "blue"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 14
+label = "Slice 7"
 type = "note"
 channel = 1
-note = 54 # F#4 (Slice 7)
+note = 54
 velocity_mode = "passthrough"
 color_idle = "blue"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 15
+label = "Slice 8"
 type = "note"
 channel = 1
-note = 55 # G-4 (Slice 8)
+note = 55
 velocity_mode = "passthrough"
 color_idle = "blue"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 0
+label = "Slice 9"
 type = "note"
 channel = 1
-note = 56 # G#4 (Slice 9)
+note = 56
 velocity_mode = "passthrough"
 color_idle = "purple"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 1
+label = "Slice 10"
 type = "note"
 channel = 1
-note = 57 # A-4 (Slice 10)
+note = 57
 velocity_mode = "passthrough"
 color_idle = "purple"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 2
+label = "Slice 11"
 type = "note"
 channel = 1
-note = 58 # A#4 (Slice 11)
+note = 58
 velocity_mode = "passthrough"
 color_idle = "purple"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 3
+label = "Slice 12"
 type = "note"
 channel = 1
-note = 59 # B-4 (Slice 12)
+note = 59
 velocity_mode = "passthrough"
 color_idle = "purple"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 4
+label = "Slice 13"
 type = "note"
 channel = 1
-note = 60 # C-5 (Slice 13)
+note = 60
 velocity_mode = "passthrough"
 color_idle = "pink"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 5
+label = "Slice 14"
 type = "note"
 channel = 1
-note = 61 # C#5 (Slice 14)
+note = 61
 velocity_mode = "passthrough"
 color_idle = "pink"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 6
+label = "Slice 15"
 type = "note"
 channel = 1
-note = 62 # D-5 (Slice 15)
+note = 62
 velocity_mode = "passthrough"
 color_idle = "pink"
 color_active = "white"
 
 [[profiles.renoise.banks.pads]]
 pad = 7
+label = "Slice 16"
 type = "note"
 channel = 1
-note = 63 # D#5 (Slice 16)
+note = 63
 velocity_mode = "passthrough"
 color_idle = "pink"
 color_active = "white"
@@ -239,9 +261,9 @@ color_active = "white"
 [[profiles.renoise.banks]]
 name = "pattern_control"
 
-# Top row (pads 0..7): Trigger song sequence slots 1..8
 [[profiles.renoise.banks.pads]]
 pad = 0
+label = "Seq 1"
 type = "osc"
 address = "/renoise/song/sequence/trigger"
 args = [1]
@@ -251,6 +273,7 @@ color_active = "green"
 
 [[profiles.renoise.banks.pads]]
 pad = 1
+label = "Seq 2"
 type = "osc"
 address = "/renoise/song/sequence/trigger"
 args = [2]
@@ -260,6 +283,7 @@ color_active = "green"
 
 [[profiles.renoise.banks.pads]]
 pad = 2
+label = "Seq 3"
 type = "osc"
 address = "/renoise/song/sequence/trigger"
 args = [3]
@@ -269,6 +293,7 @@ color_active = "green"
 
 [[profiles.renoise.banks.pads]]
 pad = 3
+label = "Seq 4"
 type = "osc"
 address = "/renoise/song/sequence/trigger"
 args = [4]
@@ -278,6 +303,7 @@ color_active = "green"
 
 [[profiles.renoise.banks.pads]]
 pad = 4
+label = "Seq 5"
 type = "osc"
 address = "/renoise/song/sequence/trigger"
 args = [5]
@@ -287,6 +313,7 @@ color_active = "cyan"
 
 [[profiles.renoise.banks.pads]]
 pad = 5
+label = "Seq 6"
 type = "osc"
 address = "/renoise/song/sequence/trigger"
 args = [6]
@@ -296,6 +323,7 @@ color_active = "cyan"
 
 [[profiles.renoise.banks.pads]]
 pad = 6
+label = "Seq 7"
 type = "osc"
 address = "/renoise/song/sequence/trigger"
 args = [7]
@@ -305,6 +333,7 @@ color_active = "cyan"
 
 [[profiles.renoise.banks.pads]]
 pad = 7
+label = "Seq 8"
 type = "osc"
 address = "/renoise/song/sequence/trigger"
 args = [8]
@@ -312,9 +341,9 @@ mode = "momentary"
 color_idle = "dim_blue"
 color_active = "cyan"
 
-# Bottom row (pads 8..11): Tracks 1..4 Mute
 [[profiles.renoise.banks.pads]]
 pad = 8
+label = "Mute 1"
 type = "osc"
 address = "/renoise/song/track/1/mute"
 mode = "momentary"
@@ -323,6 +352,7 @@ color_active = "red"
 
 [[profiles.renoise.banks.pads]]
 pad = 9
+label = "Mute 2"
 type = "osc"
 address = "/renoise/song/track/2/mute"
 mode = "momentary"
@@ -331,6 +361,7 @@ color_active = "red"
 
 [[profiles.renoise.banks.pads]]
 pad = 10
+label = "Mute 3"
 type = "osc"
 address = "/renoise/song/track/3/mute"
 mode = "momentary"
@@ -339,15 +370,16 @@ color_active = "red"
 
 [[profiles.renoise.banks.pads]]
 pad = 11
+label = "Mute 4"
 type = "osc"
 address = "/renoise/song/track/4/mute"
 mode = "momentary"
 color_idle = "amber"
 color_active = "red"
 
-# Pads 12..15: Pattern Loop, Block Loop, Metronome, MIDI/Audio Panic
 [[profiles.renoise.banks.pads]]
 pad = 12
+label = "Pat Loop"
 type = "osc"
 address = "/renoise/transport/loop/pattern"
 args = [true]
@@ -359,6 +391,7 @@ color_active = "purple"
 
 [[profiles.renoise.banks.pads]]
 pad = 13
+label = "Blk Loop"
 type = "osc"
 address = "/renoise/transport/loop/block"
 args = [true]
@@ -370,6 +403,7 @@ color_active = "sky"
 
 [[profiles.renoise.banks.pads]]
 pad = 14
+label = "Click"
 type = "osc"
 address = "/renoise/transport/record/metronome"
 args = [true]
@@ -381,6 +415,7 @@ color_active = "green"
 
 [[profiles.renoise.banks.pads]]
 pad = 15
+label = "Panic"
 type = "osc"
 address = "/renoise/transport/panic"
 mode = "momentary"
@@ -389,158 +424,179 @@ color_active = "red"
 
 # --- Pot Banks ----------------------------------------------------------------
 
-# Device mode: MIDI CCs 21..28 on Ch 1 for Renoise MIDI-Mapped Instrument Macros
 [[profiles.renoise.pot_banks]]
 pot_mode = "device"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 0
+label = "Macro 1"
 type = "cc"
 channel = 1
 cc = 21
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 1
+label = "Macro 2"
 type = "cc"
 channel = 1
 cc = 22
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 2
+label = "Macro 3"
 type = "cc"
 channel = 1
 cc = 23
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 3
+label = "Macro 4"
 type = "cc"
 channel = 1
 cc = 24
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 4
+label = "Macro 5"
 type = "cc"
 channel = 1
 cc = 25
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 5
+label = "Macro 6"
 type = "cc"
 channel = 1
 cc = 26
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 6
+label = "Macro 7"
 type = "cc"
 channel = 1
 cc = 27
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 7
+label = "Macro 8"
 type = "cc"
 channel = 1
 cc = 28
 
-# Volume mode: Renoise Tracks 1..8 Pre-FX Volume (OSC)
 [[profiles.renoise.pot_banks]]
 pot_mode = "volume"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 0
+label = "Vol 1"
 type = "osc"
 address = "/renoise/song/track/1/prefx_volume"
 feedback_address = "/renoise/song/track/1/prefx_volume"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 1
+label = "Vol 2"
 type = "osc"
 address = "/renoise/song/track/2/prefx_volume"
 feedback_address = "/renoise/song/track/2/prefx_volume"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 2
+label = "Vol 3"
 type = "osc"
 address = "/renoise/song/track/3/prefx_volume"
 feedback_address = "/renoise/song/track/3/prefx_volume"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 3
+label = "Vol 4"
 type = "osc"
 address = "/renoise/song/track/4/prefx_volume"
 feedback_address = "/renoise/song/track/4/prefx_volume"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 4
+label = "Vol 5"
 type = "osc"
 address = "/renoise/song/track/5/prefx_volume"
 feedback_address = "/renoise/song/track/5/prefx_volume"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 5
+label = "Vol 6"
 type = "osc"
 address = "/renoise/song/track/6/prefx_volume"
 feedback_address = "/renoise/song/track/6/prefx_volume"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 6
+label = "Vol 7"
 type = "osc"
 address = "/renoise/song/track/7/prefx_volume"
 feedback_address = "/renoise/song/track/7/prefx_volume"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 7
+label = "Vol 8"
 type = "osc"
 address = "/renoise/song/track/8/prefx_volume"
 feedback_address = "/renoise/song/track/8/prefx_volume"
 
-# Pan mode: Renoise Tracks 1..8 Pre-FX Panning (OSC)
 [[profiles.renoise.pot_banks]]
 pot_mode = "pan"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 0
+label = "Pan 1"
 type = "osc"
 address = "/renoise/song/track/1/prefx_panning"
 feedback_address = "/renoise/song/track/1/prefx_panning"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 1
+label = "Pan 2"
 type = "osc"
 address = "/renoise/song/track/2/prefx_panning"
 feedback_address = "/renoise/song/track/2/prefx_panning"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 2
+label = "Pan 3"
 type = "osc"
 address = "/renoise/song/track/3/prefx_panning"
 feedback_address = "/renoise/song/track/3/prefx_panning"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 3
+label = "Pan 4"
 type = "osc"
 address = "/renoise/song/track/4/prefx_panning"
 feedback_address = "/renoise/song/track/4/prefx_panning"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 4
+label = "Pan 5"
 type = "osc"
 address = "/renoise/song/track/5/prefx_panning"
 feedback_address = "/renoise/song/track/5/prefx_panning"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 5
+label = "Pan 6"
 type = "osc"
 address = "/renoise/song/track/6/prefx_panning"
 feedback_address = "/renoise/song/track/6/prefx_panning"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 6
+label = "Pan 7"
 type = "osc"
 address = "/renoise/song/track/7/prefx_panning"
 feedback_address = "/renoise/song/track/7/prefx_panning"
 
 [[profiles.renoise.pot_banks.pots]]
 pot = 7
+label = "Pan 8"
 type = "osc"
 address = "/renoise/song/track/8/prefx_panning"
 feedback_address = "/renoise/song/track/8/prefx_panning"

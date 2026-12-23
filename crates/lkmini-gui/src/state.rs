@@ -1,0 +1,547 @@
+use lkmini_core::config::{ButtonAction, Config, PadAction, PotAction, ProfileConfig};
+use lkmini_core::error::Result;
+use lkmini_core::ipc::{atomic_write_config, DaemonToGui, PotTelemetry};
+use lkmini_core::protocol::{
+    midi_note_name, ControlButton, LedMode, LedTarget, PotMode, PAD_COUNT, POT_COUNT,
+};
+use std::path::PathBuf;
+
+use crate::client::ClientEvent;
+
+/// Which control is currently focused in the Inspector panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedControl {
+    Pad(u8),
+    Pot(u8),
+    Button(ControlButton),
+}
+
+/// Pure application state for `lkmini-gui` (unit-testable without a display or daemon).
+pub struct GuiState {
+    pub daemon_connected: bool,
+    pub device_connected: bool,
+    pub device_port_name: Option<String>,
+    pub config_path: PathBuf,
+    pub committed_config: Config,
+    pub draft_config: Config,
+    pub active_profile: String,
+    pub active_bank: String,
+    pub active_pot_mode: PotMode,
+    pub shift_held: bool,
+    pub shift_inspect: bool,
+    pub pad_leds: [(LedMode, u8); PAD_COUNT],
+    pub pad_pressed: [bool; PAD_COUNT],
+    pub pots: [PotTelemetry; POT_COUNT],
+    pub selected: SelectedControl,
+    pub follow_hardware: bool,
+    pub hud_mode: bool,
+    pub show_settings: bool,
+    pub status_banner: Option<(String, bool)>,
+    pub preview_active: bool,
+    pub palette_picker_open: Option<PalettePickerSlot>,
+    pub rename_bank_buf: Option<String>,
+    pub new_profile_buf: Option<String>,
+}
+
+/// Identifies which color field's 16x8 RGB swatch popup is currently open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PalettePickerSlot {
+    PadIdle,
+    PadActive,
+    ButtonIdle,
+    ButtonActive,
+}
+
+impl GuiState {
+    /// Initialize state in Offline Mode by loading `config_path` (or falling back to a minimal valid config).
+    pub fn new_offline(config_path: PathBuf, hud_mode: bool) -> Self {
+        let (config, banner) = if config_path.exists() {
+            match Config::load(&config_path) {
+                Ok(cfg) => (cfg, None),
+                Err(err) => (
+                    Config::minimal_default(),
+                    Some((
+                        format!("Failed to load config ({err}); using minimal default"),
+                        true,
+                    )),
+                ),
+            }
+        } else {
+            (
+                Config::minimal_default(),
+                Some((
+                    format!(
+                        "Offline mode: {} not found yet (Save will create it)",
+                        config_path.display()
+                    ),
+                    false,
+                )),
+            )
+        };
+
+        let active_profile = config
+            .resolve_initial_profile(None)
+            .unwrap_or_else(|_| "default".to_string());
+        let (active_bank, active_pot_mode) = config
+            .profiles
+            .get(&active_profile)
+            .map(|p| {
+                let b_idx = p.initial_bank_index();
+                (
+                    p.banks
+                        .get(b_idx)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_default(),
+                    p.default_pot_mode,
+                )
+            })
+            .unwrap_or_else(|| (String::new(), PotMode::Device));
+
+        let mut state = Self {
+            daemon_connected: false,
+            device_connected: false,
+            device_port_name: None,
+            config_path,
+            committed_config: config.clone(),
+            draft_config: config,
+            active_profile,
+            active_bank,
+            active_pot_mode,
+            shift_held: false,
+            shift_inspect: false,
+            pad_leds: [(LedMode::Solid, 0); PAD_COUNT],
+            pad_pressed: [false; PAD_COUNT],
+            pots: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
+            selected: SelectedControl::Pad(0),
+            follow_hardware: true,
+            hud_mode,
+            show_settings: false,
+            status_banner: banner,
+            preview_active: false,
+            palette_picker_open: None,
+            rename_bank_buf: None,
+            new_profile_buf: None,
+        };
+        state.refresh_offline_leds();
+        state
+    }
+
+    /// Returns `true` when `draft_config` differs from the last applied/saved `committed_config`.
+    pub fn is_dirty(&self) -> bool {
+        self.draft_config != self.committed_config
+    }
+
+    /// Whether the mockup/inspector should show Shift-layer button labels.
+    pub fn effective_shift(&self) -> bool {
+        self.shift_held || self.shift_inspect
+    }
+
+    /// Revert unsaved draft edits back to `committed_config`.
+    pub fn revert(&mut self) {
+        self.draft_config = self.committed_config.clone();
+        self.ensure_valid_selection();
+        if !self.daemon_connected {
+            self.refresh_offline_leds();
+        }
+        self.status_banner = Some(("Reverted unsaved changes".to_string(), false));
+    }
+
+    /// Persist `draft_config` directly to disk atomically (used in Offline Mode).
+    pub fn save_offline(&mut self) -> Result<()> {
+        atomic_write_config(&self.config_path, &self.draft_config)?;
+        self.committed_config = self.draft_config.clone();
+        self.refresh_offline_leds();
+        self.status_banner = Some((
+            format!("Saved config to {}", self.config_path.display()),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Apply a `ClientEvent` received from the background IPC thread.
+    pub fn apply_client_event(&mut self, event: ClientEvent) {
+        match event {
+            ClientEvent::Connected => {
+                self.daemon_connected = true;
+                self.status_banner = Some(("Connected to lkmini-daemon".to_string(), false));
+            }
+            ClientEvent::Disconnected => {
+                self.daemon_connected = false;
+                self.device_connected = false;
+                self.device_port_name = None;
+                self.shift_held = false;
+                self.pad_pressed = [false; PAD_COUNT];
+                self.preview_active = false;
+                self.refresh_offline_leds();
+                self.status_banner = Some(("Daemon offline — editing locally".to_string(), false));
+            }
+            ClientEvent::Message(msg) => self.apply_daemon_message(*msg),
+        }
+    }
+
+    /// Apply a `DaemonToGui` protocol message to GUI state.
+    pub fn apply_daemon_message(&mut self, msg: DaemonToGui) {
+        match msg {
+            DaemonToGui::FullState {
+                device_connected,
+                port_name,
+                config,
+                active_profile,
+                active_bank,
+                active_pot_mode,
+                shift_held,
+                pad_leds,
+                pad_pressed,
+                pots,
+            } => {
+                let was_dirty = self.is_dirty();
+                self.device_connected = device_connected;
+                self.device_port_name = port_name;
+                self.committed_config = (*config).clone();
+                if !was_dirty {
+                    self.draft_config = *config;
+                }
+                self.active_profile = active_profile;
+                self.active_bank = active_bank;
+                self.active_pot_mode = active_pot_mode;
+                self.shift_held = shift_held;
+                self.pad_leds = pad_leds;
+                self.pad_pressed = pad_pressed;
+                self.pots = pots;
+                self.ensure_valid_selection();
+            }
+            DaemonToGui::DeviceStatus {
+                connected,
+                port_name,
+            } => {
+                self.device_connected = connected;
+                self.device_port_name = port_name;
+                if !connected {
+                    self.shift_held = false;
+                    self.pad_pressed = [false; PAD_COUNT];
+                }
+            }
+            DaemonToGui::PadActivity {
+                index,
+                pressed,
+                velocity: _,
+            } => {
+                if let Some(slot) = self.pad_pressed.get_mut(usize::from(index)) {
+                    *slot = pressed;
+                }
+                if pressed && self.follow_hardware {
+                    self.selected = SelectedControl::Pad(index);
+                }
+            }
+            DaemonToGui::PotUpdate(telemetry) => {
+                let idx = usize::from(telemetry.index);
+                if idx < POT_COUNT {
+                    let hw_changed = self.pots[idx].hw_value != telemetry.hw_value
+                        && telemetry.hw_value.is_some();
+                    self.pots[idx] = telemetry;
+                    if hw_changed && self.follow_hardware {
+                        self.selected = SelectedControl::Pot(telemetry.index);
+                    }
+                }
+            }
+            DaemonToGui::LedUpdate {
+                target,
+                mode,
+                color,
+            } => {
+                if let LedTarget::Pad(pad) = target {
+                    if let Some(slot) = self.pad_leds.get_mut(usize::from(pad)) {
+                        *slot = (mode, color);
+                    }
+                }
+            }
+            DaemonToGui::ModeChanged {
+                active_profile,
+                active_bank,
+                active_pot_mode,
+                shift_held,
+            } => {
+                self.active_profile = active_profile;
+                self.active_bank = active_bank;
+                self.active_pot_mode = active_pot_mode;
+                self.shift_held = shift_held;
+                self.ensure_valid_selection();
+            }
+            DaemonToGui::ConfigApplied { ok, error } => {
+                if ok {
+                    self.committed_config = self.draft_config.clone();
+                    self.status_banner = Some(("Configuration applied".to_string(), false));
+                } else {
+                    self.status_banner = Some((
+                        format!(
+                            "Apply failed: {}",
+                            error.unwrap_or_else(|| "unknown error".to_string())
+                        ),
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Ensure `active_profile` and `active_bank` always point to valid entries in `draft_config`.
+    pub fn ensure_valid_selection(&mut self) {
+        if !self
+            .draft_config
+            .profiles
+            .contains_key(&self.active_profile)
+        {
+            if let Ok(p) = self.draft_config.resolve_initial_profile(None) {
+                self.active_profile = p;
+            }
+        }
+        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
+            if profile.find_bank_index(&self.active_bank).is_none() {
+                if let Some(first) = profile.banks.first() {
+                    self.active_bank = first.name.clone();
+                }
+            }
+        }
+    }
+
+    pub fn active_profile_ref(&self) -> Option<&ProfileConfig> {
+        self.draft_config.profiles.get(&self.active_profile)
+    }
+
+    pub fn active_profile_mut(&mut self) -> Option<&mut ProfileConfig> {
+        self.draft_config.profiles.get_mut(&self.active_profile)
+    }
+
+    /// Compute pad LEDs from `draft_config`'s configured `color_idle` (for Offline Mode or live editing).
+    pub fn refresh_offline_leds(&mut self) {
+        let mut leds = [(LedMode::Solid, 0u8); PAD_COUNT];
+        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
+            if let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) {
+                for entry in &bank.pads {
+                    let idx = usize::from(entry.pad);
+                    if idx < PAD_COUNT {
+                        let (idle, active) = entry.action.colors();
+                        let color = match &entry.action {
+                            PadAction::BankSelect { target_bank, .. }
+                                if target_bank == &self.active_bank =>
+                            {
+                                active.index()
+                            }
+                            PadAction::ProfileSelect { target_profile, .. }
+                                if target_profile == &self.active_profile =>
+                            {
+                                active.index()
+                            }
+                            _ => idle.index(),
+                        };
+                        leds[idx] = (LedMode::Solid, color);
+                    }
+                }
+            }
+        }
+        self.pad_leds = leds;
+    }
+
+    /// Effective `(LedMode, color_index)` to render on pad `pad` in the mockup.
+    pub fn display_pad_led(&self, pad: u8) -> (LedMode, u8) {
+        let idx = usize::from(pad);
+        if idx >= PAD_COUNT {
+            return (LedMode::Solid, 0);
+        }
+        if self.daemon_connected && !self.is_dirty() {
+            return self.pad_leds[idx];
+        }
+        // In offline mode or while previewing unsaved draft edits, show draft colors (with live press highlight).
+        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
+            if let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) {
+                if let Some(entry) = bank.pads.iter().find(|e| e.pad == pad) {
+                    let (idle, active) = entry.action.colors();
+                    if self.pad_pressed[idx] {
+                        return (LedMode::Solid, active.index());
+                    }
+                    if let PadAction::BankSelect { target_bank, .. } = &entry.action {
+                        if target_bank == &self.active_bank {
+                            return (LedMode::Solid, active.index());
+                        }
+                    }
+                    return (LedMode::Solid, idle.index());
+                }
+            }
+        }
+        (LedMode::Solid, 0)
+    }
+
+    /// Primary label and compact technical subtitle for pad `pad`.
+    pub fn pad_labels(&self, pad: u8) -> (String, String) {
+        let Some(profile) = self.draft_config.profiles.get(&self.active_profile) else {
+            return (String::new(), String::new());
+        };
+        let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) else {
+            return (String::new(), String::new());
+        };
+        let Some(entry) = bank.pads.iter().find(|e| e.pad == pad) else {
+            return (String::new(), String::new());
+        };
+
+        let auto_sub = match &entry.action {
+            PadAction::Note { note, .. } => midi_note_name(*note),
+            PadAction::Chord { notes, .. } => {
+                if let Some(&root) = notes.first() {
+                    format!("{} ({}n)", midi_note_name(root), notes.len())
+                } else {
+                    "Chord".to_string()
+                }
+            }
+            PadAction::Cc { cc, .. } => format!("CC {cc}"),
+            PadAction::Osc { address, .. } => short_osc_label(address),
+            PadAction::BankSelect { target_bank, .. } => format!("-> {target_bank}"),
+            PadAction::NextBank { .. } => "Next Bank".to_string(),
+            PadAction::PrevBank { .. } => "Prev Bank".to_string(),
+            PadAction::ProfileSelect { target_profile, .. } => format!("Prof:{target_profile}"),
+        };
+
+        if let Some(ref lbl) = entry.label {
+            if !lbl.trim().is_empty() {
+                return (lbl.clone(), auto_sub);
+            }
+        }
+        (auto_sub, String::new())
+    }
+
+    /// Primary label and compact technical subtitle for pot `pot` (`0..=7`).
+    pub fn pot_labels(&self, pot: u8) -> (String, String) {
+        let Some(profile) = self.draft_config.profiles.get(&self.active_profile) else {
+            return (format!("Pot {}", pot + 1), "Unassigned".to_string());
+        };
+        let Some(pb_idx) = profile.resolve_pot_bank(self.active_pot_mode, &self.active_bank) else {
+            return (format!("Pot {}", pot + 1), "Unassigned".to_string());
+        };
+        let Some(entry) = profile.pot_banks[pb_idx].pots.iter().find(|p| p.pot == pot) else {
+            return (format!("Pot {}", pot + 1), "Unassigned".to_string());
+        };
+
+        let sub = match &entry.action {
+            PotAction::Cc { channel, cc, .. } => format!("Ch{channel} CC{cc}"),
+            PotAction::Osc { address, .. } => short_osc_label(address),
+        };
+        let title = entry
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Pot {}", pot + 1));
+        (title, sub)
+    }
+
+    /// Short display label for a control button binding.
+    pub fn button_label(&self, button: ControlButton, fallback: &str) -> String {
+        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
+            if let Some(entry) = profile.buttons.get(&button) {
+                if let Some(ref lbl) = entry.label {
+                    if !lbl.trim().is_empty() {
+                        return lbl.clone();
+                    }
+                }
+                return match &entry.action {
+                    ButtonAction::Osc { address, .. } => short_osc_label(address),
+                    ButtonAction::Cc { cc, .. } => format!("CC {cc}"),
+                    ButtonAction::NextBank => "Next Bank".to_string(),
+                    ButtonAction::PrevBank => "Prev Bank".to_string(),
+                    ButtonAction::BankSelect { target_bank } => format!("-> {target_bank}"),
+                    ButtonAction::NextProfile => "Next Prof".to_string(),
+                    ButtonAction::PrevProfile => "Prev Prof".to_string(),
+                    ButtonAction::ProfileSelect { target_profile } => format!("P:{target_profile}"),
+                };
+            }
+        }
+        fallback.to_string()
+    }
+}
+
+fn short_osc_label(addr: &str) -> String {
+    let parts: Vec<&str> = addr.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        [] => addr.to_string(),
+        [only] => format!("/{only}"),
+        [.., prev, last] => format!("{prev}/{last}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lkmini_core::config::{Color, PadEntry, VelocityMode};
+    use lkmini_core::palette::{contrasting_text_rgb, palette_rgb};
+
+    #[test]
+    fn offline_state_transitions_and_dirty_tracking() {
+        let dir = std::env::temp_dir().join(format!("lkmini-gui-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+
+        let mut st = GuiState::new_offline(cfg_path.clone(), false);
+        assert!(!st.daemon_connected);
+        assert!(!st.is_dirty());
+
+        // Edit draft config -> dirty becomes true
+        st.draft_config
+            .profiles
+            .get_mut(&st.active_profile)
+            .unwrap()
+            .banks[0]
+            .pads
+            .push(PadEntry {
+                pad: 0,
+                label: Some("Kick".to_string()),
+                action: PadAction::Note {
+                    channel: 10,
+                    note: 36,
+                    velocity_mode: VelocityMode::Passthrough,
+                    fixed_velocity: 100,
+                    color_idle: Color(5),
+                    color_active: Color(21),
+                },
+            });
+        assert!(st.is_dirty());
+        assert_eq!(st.pad_labels(0), ("Kick".to_string(), "C2".to_string()));
+        assert_eq!(st.display_pad_led(0), (LedMode::Solid, 5));
+
+        // Save offline clears dirty flag and writes config
+        st.save_offline().expect("offline save");
+        assert!(!st.is_dirty());
+        assert!(cfg_path.exists());
+
+        // Edit and revert restores committed state
+        st.draft_config.osc.enabled = false;
+        assert!(st.is_dirty());
+        st.revert();
+        assert!(!st.is_dirty());
+        assert!(st.draft_config.osc.enabled);
+
+        // Simulate connecting to daemon, receiving telemetry, then disconnecting back to offline
+        st.apply_client_event(ClientEvent::Connected);
+        assert!(st.daemon_connected);
+        st.apply_client_event(ClientEvent::Message(Box::new(DaemonToGui::PadActivity {
+            index: 4,
+            pressed: true,
+            velocity: 100,
+        })));
+        assert!(st.pad_pressed[4]);
+        assert_eq!(st.selected, SelectedControl::Pad(4));
+
+        st.apply_client_event(ClientEvent::Disconnected);
+        assert!(!st.daemon_connected);
+        assert!(!st.pad_pressed[4]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_contrast_helper_handles_all_128_colors() {
+        for idx in 0..128u8 {
+            let bg = palette_rgb(idx);
+            let fg = contrasting_text_rgb(bg);
+            assert!(fg == (16, 18, 22) || fg == (244, 246, 250));
+        }
+    }
+}
