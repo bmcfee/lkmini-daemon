@@ -1,0 +1,793 @@
+# Example lkmini-daemon configuration for REAPER (Default.ReaperOSC)
+#
+# In REAPER:
+#   Preferences -> Control/OSC/web -> Add -> OSC (Open Sound Control)
+#   - Pattern config: Default
+#   - Mode: Configure device IP+local port
+#   - Local listen port (REAPER receives): 8000  (matches osc.target_addr)
+#   - Device port (REAPER sends feedback): 9000  (matches osc.listen_addr)
+#   - Enable "Allow binding messages to REAPER actions and FX learn" as desired.
+#
+# MIDI routing in REAPER:
+#   - Enable "Launchkey Mini MK3 MIDI" (Port 1) for keyboard/pitch/mod/arp directly.
+#   - Enable "lkmini-daemon Out" for pad drums, chords, keyswitches, and MIDI CCs.
+#   - Optional: Send MIDI clock to "lkmini-daemon Clock/In" to tempo-sync flashing LEDs.
+
+default_profile = "reaper"
+
+[midi]
+hardware_port_match = ["Launchkey Mini MK3", "DAW"]
+virtual_out_name = "lkmini-daemon Out"
+virtual_in_name = "lkmini-daemon Clock/In"
+poll_interval_ms = 1000
+forward_clock = true
+
+# Optional firmware/model button CC overrides (1-indexed MIDI channel):
+# [midi.button_overrides.play]
+# channel = 16
+# cc = 115
+
+[osc]
+enabled = true
+listen_addr = "127.0.0.1:9000"
+target_addr = "127.0.0.1:8000"
+
+[takeover]
+# Options: "pickup", "pass_through", "scale"
+mode = "pickup"
+
+# ==============================================================================
+# Profile: reaper
+# ==============================================================================
+[profiles.reaper]
+default_bank = "drums"
+default_pot_mode = "device"
+
+# --- Transport & Navigation Buttons (Default.ReaperOSC) -----------------------
+[profiles.reaper.buttons.play]
+type = "osc"
+address = "/play"
+args = [1.0]
+mode = "momentary"
+feedback_address = "/play"
+color_idle = "dim_green"
+color_active = "green"
+
+[profiles.reaper.buttons.record]
+type = "osc"
+address = "/record"
+args = [1.0]
+mode = "momentary"
+feedback_address = "/record"
+color_idle = "dim_red"
+color_active = "red"
+led_mode_active = "flashing"
+
+[profiles.reaper.buttons.scene_launch]
+type = "next_bank"
+
+[profiles.reaper.buttons.stop_solo_mute]
+type = "osc"
+address = "/stop"
+args = [1.0]
+mode = "momentary"
+color_idle = "dim_white"
+color_active = "amber"
+
+[profiles.reaper.buttons.track_left]
+type = "osc"
+address = "/device/track/-"
+args = [1.0]
+mode = "momentary"
+
+[profiles.reaper.buttons.track_right]
+type = "osc"
+address = "/device/track/+"
+args = [1.0]
+mode = "momentary"
+
+[profiles.reaper.buttons.shift_scene_up]
+type = "prev_bank"
+
+[profiles.reaper.buttons.shift_scene_down]
+type = "next_bank"
+
+# --- Bank 1: 16-Pad GM Drum Kit (MIDI Channel 10) -----------------------------
+[[profiles.reaper.banks]]
+name = "drums"
+
+# Bottom row (pads 8..15): Kick, Snare, Rim, Clap, Closed/Pedal/Open Hat, Crash
+[[profiles.reaper.banks.pads]]
+pad = 8
+type = "note"
+channel = 10
+note = 36 # Acoustic Bass Drum
+velocity_mode = "passthrough"
+color_idle = "red"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 9
+type = "note"
+channel = 10
+note = 38 # Acoustic Snare
+velocity_mode = "passthrough"
+color_idle = "orange"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 10
+type = "note"
+channel = 10
+note = 37 # Side Stick
+velocity_mode = "passthrough"
+color_idle = "amber"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 11
+type = "note"
+channel = 10
+note = 39 # Hand Clap
+velocity_mode = "passthrough"
+color_idle = "amber"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 12
+type = "note"
+channel = 10
+note = 42 # Closed Hi-Hat
+velocity_mode = "passthrough"
+color_idle = "cyan"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 13
+type = "note"
+channel = 10
+note = 44 # Pedal Hi-Hat
+velocity_mode = "passthrough"
+color_idle = "sky"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 14
+type = "note"
+channel = 10
+note = 46 # Open Hi-Hat
+velocity_mode = "passthrough"
+color_idle = "blue"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 15
+type = "note"
+channel = 10
+note = 49 # Crash Cymbal 1
+velocity_mode = "passthrough"
+color_idle = "purple"
+color_active = "white"
+
+# Top row (pads 0..7): Toms, Ride, Percussion
+[[profiles.reaper.banks.pads]]
+pad = 0
+type = "note"
+channel = 10
+note = 41 # Low Floor Tom
+velocity_mode = "passthrough"
+color_idle = "green"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 1
+type = "note"
+channel = 10
+note = 45 # Low Tom
+velocity_mode = "passthrough"
+color_idle = "green"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 2
+type = "note"
+channel = 10
+note = 48 # Hi-Mid Tom
+velocity_mode = "passthrough"
+color_idle = "lime"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 3
+type = "note"
+channel = 10
+note = 50 # High Tom
+velocity_mode = "passthrough"
+color_idle = "lime"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 4
+type = "note"
+channel = 10
+note = 51 # Ride Cymbal 1
+velocity_mode = "passthrough"
+color_idle = "violet"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 5
+type = "note"
+channel = 10
+note = 56 # Cowbell
+velocity_mode = "passthrough"
+color_idle = "pink"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 6
+type = "note"
+channel = 10
+note = 54 # Tambourine
+velocity_mode = "passthrough"
+color_idle = "pink"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 7
+type = "note"
+channel = 10
+note = 75 # Claves
+velocity_mode = "passthrough"
+color_idle = "mint"
+color_active = "white"
+
+# --- Bank 2: Scale Chords & Articulation Keyswitches --------------------------
+[[profiles.reaper.banks]]
+name = "keys_keyswitches"
+
+# Top row (pads 0..6): C Minor diatonic triads (velocity passthrough on Ch 1)
+[[profiles.reaper.banks.pads]]
+pad = 0
+type = "chord"
+channel = 1
+notes = [60, 63, 67] # Cm
+velocity_mode = "passthrough"
+color_idle = "blue"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 1
+type = "chord"
+channel = 1
+notes = [62, 65, 68] # Ddim
+velocity_mode = "passthrough"
+color_idle = "sky"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 2
+type = "chord"
+channel = 1
+notes = [63, 67, 70] # Eb
+velocity_mode = "passthrough"
+color_idle = "blue"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 3
+type = "chord"
+channel = 1
+notes = [65, 68, 72] # Fm
+velocity_mode = "passthrough"
+color_idle = "blue"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 4
+type = "chord"
+channel = 1
+notes = [67, 70, 74] # Gm
+velocity_mode = "passthrough"
+color_idle = "blue"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 5
+type = "chord"
+channel = 1
+notes = [68, 72, 75] # Ab
+velocity_mode = "passthrough"
+color_idle = "cyan"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 6
+type = "chord"
+channel = 1
+notes = [70, 74, 77] # Bb
+velocity_mode = "passthrough"
+color_idle = "cyan"
+color_active = "white"
+
+# Pad 7: Sustain hold toggle (CC 64)
+[[profiles.reaper.banks.pads]]
+pad = 7
+type = "cc"
+channel = 1
+cc = 64
+mode = "toggle"
+on_value = 127
+off_value = 0
+color_idle = "dim_white"
+color_active = "amber"
+
+# Bottom row (pads 8..13): Fixed-velocity articulation keyswitches (C0..F0, notes 12..17)
+[[profiles.reaper.banks.pads]]
+pad = 8
+type = "note"
+channel = 1
+note = 12
+velocity_mode = "fixed"
+fixed_velocity = 100
+color_idle = "purple"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 9
+type = "note"
+channel = 1
+note = 13
+velocity_mode = "fixed"
+fixed_velocity = 100
+color_idle = "purple"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 10
+type = "note"
+channel = 1
+note = 14
+velocity_mode = "fixed"
+fixed_velocity = 100
+color_idle = "purple"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 11
+type = "note"
+channel = 1
+note = 15
+velocity_mode = "fixed"
+fixed_velocity = 100
+color_idle = "purple"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 12
+type = "note"
+channel = 1
+note = 16
+velocity_mode = "fixed"
+fixed_velocity = 100
+color_idle = "purple"
+color_active = "white"
+
+[[profiles.reaper.banks.pads]]
+pad = 13
+type = "note"
+channel = 1
+note = 17
+velocity_mode = "fixed"
+fixed_velocity = 100
+color_idle = "purple"
+color_active = "white"
+
+# Pads 14..15: Direct bank jump pads
+[[profiles.reaper.banks.pads]]
+pad = 14
+type = "bank_select"
+target_bank = "drums"
+color_idle = "dim_green"
+color_active = "green"
+
+[[profiles.reaper.banks.pads]]
+pad = 15
+type = "bank_select"
+target_bank = "mixer"
+color_idle = "dim_blue"
+color_active = "blue"
+
+# --- Bank 3: REAPER OSC Mixer & Transport Controls ----------------------------
+[[profiles.reaper.banks]]
+name = "mixer"
+
+# Top row (pads 0..3): Tracks 1..4 Mute
+[[profiles.reaper.banks.pads]]
+pad = 0
+type = "osc"
+address = "/track/1/mute/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/1/mute"
+color_idle = "dim_white"
+color_active = "amber"
+
+[[profiles.reaper.banks.pads]]
+pad = 1
+type = "osc"
+address = "/track/2/mute/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/2/mute"
+color_idle = "dim_white"
+color_active = "amber"
+
+[[profiles.reaper.banks.pads]]
+pad = 2
+type = "osc"
+address = "/track/3/mute/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/3/mute"
+color_idle = "dim_white"
+color_active = "amber"
+
+[[profiles.reaper.banks.pads]]
+pad = 3
+type = "osc"
+address = "/track/4/mute/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/4/mute"
+color_idle = "dim_white"
+color_active = "amber"
+
+# Top row (pads 4..7): Tracks 1..4 Solo
+[[profiles.reaper.banks.pads]]
+pad = 4
+type = "osc"
+address = "/track/1/solo/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/1/solo"
+color_idle = "dim_blue"
+color_active = "cyan"
+
+[[profiles.reaper.banks.pads]]
+pad = 5
+type = "osc"
+address = "/track/2/solo/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/2/solo"
+color_idle = "dim_blue"
+color_active = "cyan"
+
+[[profiles.reaper.banks.pads]]
+pad = 6
+type = "osc"
+address = "/track/3/solo/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/3/solo"
+color_idle = "dim_blue"
+color_active = "cyan"
+
+[[profiles.reaper.banks.pads]]
+pad = 7
+type = "osc"
+address = "/track/4/solo/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/4/solo"
+color_idle = "dim_blue"
+color_active = "cyan"
+
+# Bottom row (pads 8..11): Tracks 1..4 Record Arm
+[[profiles.reaper.banks.pads]]
+pad = 8
+type = "osc"
+address = "/track/1/recarm/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/1/recarm"
+color_idle = "dim_red"
+color_active = "red"
+led_mode_active = "pulsing"
+
+[[profiles.reaper.banks.pads]]
+pad = 9
+type = "osc"
+address = "/track/2/recarm/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/2/recarm"
+color_idle = "dim_red"
+color_active = "red"
+led_mode_active = "pulsing"
+
+[[profiles.reaper.banks.pads]]
+pad = 10
+type = "osc"
+address = "/track/3/recarm/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/3/recarm"
+color_idle = "dim_red"
+color_active = "red"
+led_mode_active = "pulsing"
+
+[[profiles.reaper.banks.pads]]
+pad = 11
+type = "osc"
+address = "/track/4/recarm/toggle"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/track/4/recarm"
+color_idle = "dim_red"
+color_active = "red"
+led_mode_active = "pulsing"
+
+# Pads 12..15: Metronome, Loop/Repeat, Bank jumps
+[[profiles.reaper.banks.pads]]
+pad = 12
+type = "osc"
+address = "/click"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/click"
+color_idle = "dim_white"
+color_active = "green"
+
+[[profiles.reaper.banks.pads]]
+pad = 13
+type = "osc"
+address = "/repeat"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/repeat"
+color_idle = "dim_white"
+color_active = "purple"
+
+[[profiles.reaper.banks.pads]]
+pad = 14
+type = "bank_select"
+target_bank = "drums"
+color_idle = "dim_green"
+color_active = "green"
+
+[[profiles.reaper.banks.pads]]
+pad = 15
+type = "bank_select"
+target_bank = "keys_keyswitches"
+color_idle = "dim_blue"
+color_active = "blue"
+
+# --- Pot Banks (keyed by hardware Shift+Pot Mode) -----------------------------
+
+# Device mode: Focused FX Parameters 1..8
+[[profiles.reaper.pot_banks]]
+pot_mode = "device"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 0
+type = "osc"
+address = "/fxparam/1/value"
+feedback_address = "/fxparam/1/value"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 1
+type = "osc"
+address = "/fxparam/2/value"
+feedback_address = "/fxparam/2/value"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 2
+type = "osc"
+address = "/fxparam/3/value"
+feedback_address = "/fxparam/3/value"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 3
+type = "osc"
+address = "/fxparam/4/value"
+feedback_address = "/fxparam/4/value"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 4
+type = "osc"
+address = "/fxparam/5/value"
+feedback_address = "/fxparam/5/value"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 5
+type = "osc"
+address = "/fxparam/6/value"
+feedback_address = "/fxparam/6/value"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 6
+type = "osc"
+address = "/fxparam/7/value"
+feedback_address = "/fxparam/7/value"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 7
+type = "osc"
+address = "/fxparam/8/value"
+feedback_address = "/fxparam/8/value"
+
+# Volume mode: Tracks 1..8 Volume
+[[profiles.reaper.pot_banks]]
+pot_mode = "volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 0
+type = "osc"
+address = "/track/1/volume"
+feedback_address = "/track/1/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 1
+type = "osc"
+address = "/track/2/volume"
+feedback_address = "/track/2/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 2
+type = "osc"
+address = "/track/3/volume"
+feedback_address = "/track/3/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 3
+type = "osc"
+address = "/track/4/volume"
+feedback_address = "/track/4/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 4
+type = "osc"
+address = "/track/5/volume"
+feedback_address = "/track/5/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 5
+type = "osc"
+address = "/track/6/volume"
+feedback_address = "/track/6/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 6
+type = "osc"
+address = "/track/7/volume"
+feedback_address = "/track/7/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 7
+type = "osc"
+address = "/track/8/volume"
+feedback_address = "/track/8/volume"
+
+# Pan mode: Tracks 1..8 Pan
+[[profiles.reaper.pot_banks]]
+pot_mode = "pan"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 0
+type = "osc"
+address = "/track/1/pan"
+feedback_address = "/track/1/pan"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 1
+type = "osc"
+address = "/track/2/pan"
+feedback_address = "/track/2/pan"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 2
+type = "osc"
+address = "/track/3/pan"
+feedback_address = "/track/3/pan"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 3
+type = "osc"
+address = "/track/4/pan"
+feedback_address = "/track/4/pan"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 4
+type = "osc"
+address = "/track/5/pan"
+feedback_address = "/track/5/pan"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 5
+type = "osc"
+address = "/track/6/pan"
+feedback_address = "/track/6/pan"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 6
+type = "osc"
+address = "/track/7/pan"
+feedback_address = "/track/7/pan"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 7
+type = "osc"
+address = "/track/8/pan"
+feedback_address = "/track/8/pan"
+
+# Send A mode: Tracks 1..8 Send 1 Volume
+[[profiles.reaper.pot_banks]]
+pot_mode = "send_a"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 0
+type = "osc"
+address = "/track/1/send/1/volume"
+feedback_address = "/track/1/send/1/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 1
+type = "osc"
+address = "/track/2/send/1/volume"
+feedback_address = "/track/2/send/1/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 2
+type = "osc"
+address = "/track/3/send/1/volume"
+feedback_address = "/track/3/send/1/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 3
+type = "osc"
+address = "/track/4/send/1/volume"
+feedback_address = "/track/4/send/1/volume"
+
+# Send B mode: Tracks 1..8 Send 2 Volume
+[[profiles.reaper.pot_banks]]
+pot_mode = "send_b"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 0
+type = "osc"
+address = "/track/1/send/2/volume"
+feedback_address = "/track/1/send/2/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 1
+type = "osc"
+address = "/track/2/send/2/volume"
+feedback_address = "/track/2/send/2/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 2
+type = "osc"
+address = "/track/3/send/2/volume"
+feedback_address = "/track/3/send/2/volume"
+
+[[profiles.reaper.pot_banks.pots]]
+pot = 3
+type = "osc"
+address = "/track/4/send/2/volume"
+feedback_address = "/track/4/send/2/volume"

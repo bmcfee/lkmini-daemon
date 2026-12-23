@@ -1,0 +1,946 @@
+use rosc::OscType;
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::error::{DaemonError, Result};
+use crate::protocol::{
+    named_palette_color, ButtonAddress, ButtonMap, ControlButton, LedMode, PotMode, PAD_COUNT,
+    POT_COUNT,
+};
+use crate::soft_takeover::TakeoverMode;
+
+/// Default configuration path: `$XDG_CONFIG_HOME/lkmini-daemon/config.toml` or
+/// `$HOME/.config/lkmini-daemon/config.toml`.
+pub fn default_config_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg)
+                .join("lkmini-daemon")
+                .join("config.toml");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("lkmini-daemon")
+            .join("config.toml");
+    }
+    PathBuf::from("config.toml")
+}
+
+/// Launchkey palette color (`0..=127`), deserializable from an integer or a color name
+/// (e.g. `21`, `"green"`, `"red"`, `"amber"`, `"off"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct Color(pub u8);
+
+impl Color {
+    #[inline]
+    pub const fn index(self) -> u8 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ColorVisitor;
+
+        impl<'de> Visitor<'de> for ColorVisitor {
+            type Value = Color;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a palette index (0..=127) or a named Launchkey color")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if v <= 127 {
+                    Ok(Color(v as u8))
+                } else {
+                    Err(E::custom(format!("color index {v} exceeds 127")))
+                }
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if (0..=127).contains(&v) {
+                    Ok(Color(v as u8))
+                } else {
+                    Err(E::custom(format!("color index {v} out of range 0..=127")))
+                }
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                named_palette_color(v)
+                    .map(Color)
+                    .ok_or_else(|| E::custom(format!("unknown color name '{v}'")))
+            }
+        }
+
+        deserializer.deserialize_any(ColorVisitor)
+    }
+}
+
+/// Top-level daemon configuration loaded from TOML.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Config {
+    #[serde(default)]
+    pub midi: MidiConfig,
+    #[serde(default)]
+    pub osc: OscConfig,
+    #[serde(default)]
+    pub takeover: TakeoverConfig,
+    /// Profile activated at startup unless overridden by `--profile`.
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    /// Named profiles switchable via CLI or button/pad actions.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileConfig>,
+}
+
+impl Config {
+    /// Load and validate a configuration file from disk.
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|source| DaemonError::ConfigRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let cfg = Self::parse_str(&raw, path)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Parse TOML from a string without touching the filesystem (useful for tests).
+    pub fn parse_str(raw: &str, path_for_err: &Path) -> Result<Self> {
+        let cfg: Self = toml::from_str(raw).map_err(|source| DaemonError::ConfigParse {
+            path: path_for_err.to_path_buf(),
+            source,
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Build the effective `ButtonMap` by merging default constants with `midi.button_overrides`.
+    pub fn build_button_map(&self) -> ButtonMap {
+        let mut map = ButtonMap::default();
+        for (&btn, ov) in &self.midi.button_overrides {
+            map.set(
+                btn,
+                ButtonAddress {
+                    channel: ov.channel.saturating_sub(1),
+                    cc: ov.cc,
+                },
+            );
+        }
+        map
+    }
+
+    /// Resolve the initial profile name, applying an optional CLI override.
+    pub fn resolve_initial_profile(&self, cli_override: Option<&str>) -> Result<String> {
+        if let Some(name) = cli_override {
+            if self.profiles.contains_key(name) {
+                return Ok(name.to_string());
+            }
+            return Err(DaemonError::ConfigValidation(format!(
+                "requested profile '{name}' does not exist"
+            )));
+        }
+        if let Some(ref name) = self.default_profile {
+            if self.profiles.contains_key(name) {
+                return Ok(name.clone());
+            }
+        }
+        self.profiles
+            .keys()
+            .next()
+            .cloned()
+            .ok_or_else(|| DaemonError::ConfigValidation("no profiles configured".into()))
+    }
+
+    /// Validate all structural, range, and cross-reference invariants.
+    pub fn validate(&self) -> Result<()> {
+        if self.profiles.is_empty() {
+            return Err(DaemonError::ConfigValidation(
+                "at least one profile must be defined under [profiles.<name>]".into(),
+            ));
+        }
+
+        if let Some(ref def) = self.default_profile {
+            if !self.profiles.contains_key(def) {
+                return Err(DaemonError::ConfigValidation(format!(
+                    "default_profile '{def}' not found in profiles"
+                )));
+            }
+        }
+
+        for (btn, ov) in &self.midi.button_overrides {
+            validate_channel(ov.channel, &format!("midi.button_overrides.{btn}"))?;
+            validate_u7(ov.cc, &format!("midi.button_overrides.{btn}.cc"))?;
+        }
+
+        for (profile_name, profile) in &self.profiles {
+            self.validate_profile(profile_name, profile)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_profile(&self, name: &str, profile: &ProfileConfig) -> Result<()> {
+        if profile.banks.is_empty() {
+            return Err(DaemonError::ConfigValidation(format!(
+                "profile '{name}' must define at least one pad bank"
+            )));
+        }
+
+        let mut bank_names = HashSet::new();
+        for bank in &profile.banks {
+            if bank.name.trim().is_empty() {
+                return Err(DaemonError::ConfigValidation(format!(
+                    "profile '{name}' contains a bank with an empty name"
+                )));
+            }
+            if !bank_names.insert(bank.name.as_str()) {
+                return Err(DaemonError::ConfigValidation(format!(
+                    "profile '{name}' has duplicate bank name '{}'",
+                    bank.name
+                )));
+            }
+        }
+
+        if let Some(ref def_bank) = profile.default_bank {
+            if !bank_names.contains(def_bank.as_str()) {
+                return Err(DaemonError::ConfigValidation(format!(
+                    "profile '{name}' default_bank '{def_bank}' does not exist"
+                )));
+            }
+        }
+
+        for bank in &profile.banks {
+            let mut seen_pads = [false; PAD_COUNT];
+            for entry in &bank.pads {
+                let ctx = format!("profile '{name}' bank '{}' pad {}", bank.name, entry.pad);
+                if usize::from(entry.pad) >= PAD_COUNT {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: pad index must be in 0..=15"
+                    )));
+                }
+                if seen_pads[usize::from(entry.pad)] {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: duplicate pad definition"
+                    )));
+                }
+                seen_pads[usize::from(entry.pad)] = true;
+                self.validate_pad_action(&entry.action, &bank_names, &ctx)?;
+            }
+        }
+
+        for (idx, pot_bank) in profile.pot_banks.iter().enumerate() {
+            let bctx = format!("profile '{name}' pot_banks[{idx}]");
+            if let Some(ref pb) = pot_bank.pad_bank {
+                if !bank_names.contains(pb.as_str()) {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{bctx}: referenced pad_bank '{pb}' does not exist"
+                    )));
+                }
+            }
+            let mut seen_pots = [false; POT_COUNT];
+            for entry in &pot_bank.pots {
+                let ctx = format!("{bctx} pot {}", entry.pot);
+                if usize::from(entry.pot) >= POT_COUNT {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: pot index must be in 0..=7"
+                    )));
+                }
+                if seen_pots[usize::from(entry.pot)] {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: duplicate pot definition"
+                    )));
+                }
+                seen_pots[usize::from(entry.pot)] = true;
+                match &entry.action {
+                    PotAction::Cc {
+                        channel,
+                        cc,
+                        min,
+                        max,
+                    } => {
+                        validate_channel(*channel, &ctx)?;
+                        validate_u7(*cc, &format!("{ctx}.cc"))?;
+                        validate_u7(*min, &format!("{ctx}.min"))?;
+                        validate_u7(*max, &format!("{ctx}.max"))?;
+                    }
+                    PotAction::Osc {
+                        address,
+                        min,
+                        max,
+                        feedback_address,
+                    } => {
+                        validate_osc_address(address, &format!("{ctx}.address"))?;
+                        if let Some(ref fb) = feedback_address {
+                            validate_osc_address(fb, &format!("{ctx}.feedback_address"))?;
+                        }
+                        if (max - min).abs() <= f32::EPSILON {
+                            return Err(DaemonError::ConfigValidation(format!(
+                                "{ctx}: OSC min ({min}) and max ({max}) must differ"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (btn, action) in &profile.buttons {
+            let ctx = format!("profile '{name}' button '{btn}'");
+            self.validate_button_action(action, &bank_names, &ctx)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_pad_action(
+        &self,
+        action: &PadAction,
+        bank_names: &HashSet<&str>,
+        ctx: &str,
+    ) -> Result<()> {
+        match action {
+            PadAction::Note {
+                channel,
+                note,
+                fixed_velocity,
+                ..
+            } => {
+                validate_channel(*channel, ctx)?;
+                validate_u7(*note, &format!("{ctx}.note"))?;
+                validate_u7(*fixed_velocity, &format!("{ctx}.fixed_velocity"))?;
+            }
+            PadAction::Chord {
+                channel,
+                notes,
+                fixed_velocity,
+                ..
+            } => {
+                validate_channel(*channel, ctx)?;
+                if notes.is_empty() {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: chord must contain at least one note"
+                    )));
+                }
+                for &n in notes {
+                    validate_u7(n, &format!("{ctx}.notes"))?;
+                }
+                validate_u7(*fixed_velocity, &format!("{ctx}.fixed_velocity"))?;
+            }
+            PadAction::Cc {
+                channel,
+                cc,
+                on_value,
+                off_value,
+                ..
+            } => {
+                validate_channel(*channel, ctx)?;
+                validate_u7(*cc, &format!("{ctx}.cc"))?;
+                validate_u7(*on_value, &format!("{ctx}.on_value"))?;
+                validate_u7(*off_value, &format!("{ctx}.off_value"))?;
+            }
+            PadAction::Osc {
+                address,
+                feedback_address,
+                ..
+            } => {
+                validate_osc_address(address, &format!("{ctx}.address"))?;
+                if let Some(ref fb) = feedback_address {
+                    validate_osc_address(fb, &format!("{ctx}.feedback_address"))?;
+                }
+            }
+            PadAction::BankSelect { target_bank, .. } => {
+                if !bank_names.contains(target_bank.as_str()) {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: target_bank '{target_bank}' does not exist"
+                    )));
+                }
+            }
+            PadAction::ProfileSelect { target_profile, .. } => {
+                if !self.profiles.contains_key(target_profile) {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: target_profile '{target_profile}' does not exist"
+                    )));
+                }
+            }
+            PadAction::NextBank { .. } | PadAction::PrevBank { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn validate_button_action(
+        &self,
+        action: &ButtonAction,
+        bank_names: &HashSet<&str>,
+        ctx: &str,
+    ) -> Result<()> {
+        match action {
+            ButtonAction::Osc {
+                address,
+                feedback_address,
+                ..
+            } => {
+                validate_osc_address(address, &format!("{ctx}.address"))?;
+                if let Some(ref fb) = feedback_address {
+                    validate_osc_address(fb, &format!("{ctx}.feedback_address"))?;
+                }
+            }
+            ButtonAction::Cc {
+                channel,
+                cc,
+                on_value,
+                off_value,
+                ..
+            } => {
+                validate_channel(*channel, ctx)?;
+                validate_u7(*cc, &format!("{ctx}.cc"))?;
+                validate_u7(*on_value, &format!("{ctx}.on_value"))?;
+                validate_u7(*off_value, &format!("{ctx}.off_value"))?;
+            }
+            ButtonAction::BankSelect { target_bank } => {
+                if !bank_names.contains(target_bank.as_str()) {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: target_bank '{target_bank}' does not exist"
+                    )));
+                }
+            }
+            ButtonAction::ProfileSelect { target_profile } => {
+                if !self.profiles.contains_key(target_profile) {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: target_profile '{target_profile}' does not exist"
+                    )));
+                }
+            }
+            ButtonAction::NextBank
+            | ButtonAction::PrevBank
+            | ButtonAction::NextProfile
+            | ButtonAction::PrevProfile => {}
+        }
+        Ok(())
+    }
+}
+
+fn validate_channel(ch: u8, ctx: &str) -> Result<()> {
+    if (1..=16).contains(&ch) {
+        Ok(())
+    } else {
+        Err(DaemonError::ConfigValidation(format!(
+            "{ctx}: MIDI channel {ch} must be in 1..=16"
+        )))
+    }
+}
+
+fn validate_u7(val: u8, ctx: &str) -> Result<()> {
+    if val <= 127 {
+        Ok(())
+    } else {
+        Err(DaemonError::ConfigValidation(format!(
+            "{ctx}: MIDI data byte {val} must be in 0..=127"
+        )))
+    }
+}
+
+fn validate_osc_address(addr: &str, ctx: &str) -> Result<()> {
+    if addr.starts_with('/') && addr.len() > 1 {
+        Ok(())
+    } else {
+        Err(DaemonError::ConfigValidation(format!(
+            "{ctx}: OSC address '{addr}' must start with '/'"
+        )))
+    }
+}
+
+/// MIDI subsystem configuration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MidiConfig {
+    /// Substrings used to match Launchkey Mini MK3 Port 2 (case-insensitive).
+    #[serde(default = "default_hardware_match")]
+    pub hardware_port_match: Vec<String>,
+    /// Optional explicit port substring override (CLI `--port` takes precedence).
+    #[serde(default)]
+    pub hardware_port_override: Option<String>,
+    /// Name of the ALSA virtual output port exposed to DAWs.
+    #[serde(default = "default_virtual_out_name")]
+    pub virtual_out_name: String,
+    /// Name of the ALSA virtual input port for MIDI clock and feedback from DAWs.
+    #[serde(default = "default_virtual_in_name")]
+    pub virtual_in_name: String,
+    /// Hotplug poll interval in milliseconds.
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    /// Forward MIDI clock (`0xF8`/`0xFA`/`0xFB`/`0xFC`) from virtual input to hardware Port 2.
+    #[serde(default = "default_true")]
+    pub forward_clock: bool,
+    /// Optional overrides for Port 2 control button `(channel, cc)` addresses.
+    #[serde(default)]
+    pub button_overrides: BTreeMap<ControlButton, ButtonOverrideConfig>,
+}
+
+impl Default for MidiConfig {
+    fn default() -> Self {
+        Self {
+            hardware_port_match: default_hardware_match(),
+            hardware_port_override: None,
+            virtual_out_name: default_virtual_out_name(),
+            virtual_in_name: default_virtual_in_name(),
+            poll_interval_ms: default_poll_interval_ms(),
+            forward_clock: true,
+            button_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct ButtonOverrideConfig {
+    /// 1-indexed MIDI channel (`1..=16`).
+    pub channel: u8,
+    /// MIDI CC number (`0..=127`).
+    pub cc: u8,
+}
+
+/// Bidirectional UDP OSC configuration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OscConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_osc_listen")]
+    pub listen_addr: String,
+    #[serde(default = "default_osc_target")]
+    pub target_addr: String,
+}
+
+impl Default for OscConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_addr: default_osc_listen(),
+            target_addr: default_osc_target(),
+        }
+    }
+}
+
+/// Soft-takeover default configuration.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TakeoverConfig {
+    #[serde(default)]
+    pub mode: TakeoverMode,
+}
+
+/// A named profile containing pad banks, pot banks, and control button bindings.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProfileConfig {
+    #[serde(default)]
+    pub default_bank: Option<String>,
+    #[serde(default)]
+    pub default_pot_mode: PotMode,
+    #[serde(default)]
+    pub banks: Vec<PadBankConfig>,
+    #[serde(default)]
+    pub pot_banks: Vec<PotBankConfig>,
+    #[serde(default)]
+    pub buttons: BTreeMap<ControlButton, ButtonAction>,
+}
+
+impl ProfileConfig {
+    /// Resolve the initial pad bank index for this profile.
+    pub fn initial_bank_index(&self) -> usize {
+        if let Some(ref name) = self.default_bank {
+            if let Some(idx) = self.banks.iter().position(|b| b.name == *name) {
+                return idx;
+            }
+        }
+        0
+    }
+
+    /// Find the index of a pad bank by name.
+    pub fn find_bank_index(&self, name: &str) -> Option<usize> {
+        self.banks.iter().position(|b| b.name == name)
+    }
+
+    /// Resolve the active pot bank index for `(pot_mode, pad_bank_name)` using specificity priority:
+    /// 1. Exact `(Some(pot_mode), Some(pad_bank_name))`
+    /// 2. `(Some(pot_mode), None)`
+    /// 3. `(None, Some(pad_bank_name))`
+    /// 4. `(None, None)`
+    pub fn resolve_pot_bank(&self, pot_mode: PotMode, pad_bank_name: &str) -> Option<usize> {
+        self.pot_banks
+            .iter()
+            .position(|pb| pb.pot_mode == Some(pot_mode) && pb.pad_bank.as_deref() == Some(pad_bank_name))
+            .or_else(|| {
+                self.pot_banks
+                    .iter()
+                    .position(|pb| pb.pot_mode == Some(pot_mode) && pb.pad_bank.is_none())
+            })
+            .or_else(|| {
+                self.pot_banks
+                    .iter()
+                    .position(|pb| pb.pot_mode.is_none() && pb.pad_bank.as_deref() == Some(pad_bank_name))
+            })
+            .or_else(|| {
+                self.pot_banks
+                    .iter()
+                    .position(|pb| pb.pot_mode.is_none() && pb.pad_bank.is_none())
+            })
+    }
+}
+
+/// One 16-pad bank/page.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PadBankConfig {
+    pub name: String,
+    #[serde(default)]
+    pub pads: Vec<PadEntry>,
+}
+
+/// A single pad assignment (`0..=15`) inside a `PadBankConfig`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PadEntry {
+    pub pad: u8,
+    #[serde(flatten)]
+    pub action: PadAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VelocityMode {
+    #[default]
+    Passthrough,
+    Fixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    #[default]
+    Momentary,
+    Toggle,
+}
+
+/// Typed OSC argument value representable in TOML.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum OscArgValue {
+    Bool(bool),
+    Int(i32),
+    Float(f32),
+    String(String),
+}
+
+impl OscArgValue {
+    pub fn to_osc_type(&self) -> OscType {
+        match self {
+            Self::Bool(b) => OscType::Bool(*b),
+            Self::Int(i) => OscType::Int(*i),
+            Self::Float(f) => OscType::Float(*f),
+            Self::String(s) => OscType::String(s.clone()),
+        }
+    }
+}
+
+/// Action executed when a Session pad (`0..=15`) is pressed/released.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PadAction {
+    Note {
+        #[serde(default = "default_channel")]
+        channel: u8,
+        note: u8,
+        #[serde(default)]
+        velocity_mode: VelocityMode,
+        #[serde(default = "default_fixed_velocity")]
+        fixed_velocity: u8,
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+    },
+    Chord {
+        #[serde(default = "default_channel")]
+        channel: u8,
+        notes: Vec<u8>,
+        #[serde(default)]
+        velocity_mode: VelocityMode,
+        #[serde(default = "default_fixed_velocity")]
+        fixed_velocity: u8,
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+    },
+    Cc {
+        #[serde(default = "default_channel")]
+        channel: u8,
+        cc: u8,
+        #[serde(default)]
+        mode: TriggerMode,
+        #[serde(default = "default_cc_on")]
+        on_value: u8,
+        #[serde(default)]
+        off_value: u8,
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+        #[serde(default)]
+        led_mode_active: LedMode,
+    },
+    Osc {
+        address: String,
+        #[serde(default)]
+        args: Vec<OscArgValue>,
+        #[serde(default)]
+        off_args: Option<Vec<OscArgValue>>,
+        #[serde(default)]
+        mode: TriggerMode,
+        #[serde(default)]
+        feedback_address: Option<String>,
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+        #[serde(default)]
+        led_mode_active: LedMode,
+    },
+    BankSelect {
+        target_bank: String,
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+    },
+    NextBank {
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+    },
+    PrevBank {
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+    },
+    ProfileSelect {
+        target_profile: String,
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+    },
+}
+
+/// Rotary pot bank definition keyed by hardware `PotMode` and/or active pad bank name.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PotBankConfig {
+    #[serde(default)]
+    pub pot_mode: Option<PotMode>,
+    #[serde(default)]
+    pub pad_bank: Option<String>,
+    #[serde(default)]
+    pub takeover: Option<TakeoverMode>,
+    #[serde(default)]
+    pub pots: Vec<PotEntry>,
+}
+
+/// A single rotary pot assignment (`0..=7`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PotEntry {
+    pub pot: u8,
+    #[serde(flatten)]
+    pub action: PotAction,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PotAction {
+    Cc {
+        #[serde(default = "default_channel")]
+        channel: u8,
+        cc: u8,
+        #[serde(default)]
+        min: u8,
+        #[serde(default = "default_cc_on")]
+        max: u8,
+    },
+    Osc {
+        address: String,
+        #[serde(default)]
+        min: f32,
+        #[serde(default = "default_osc_max")]
+        max: f32,
+        #[serde(default)]
+        feedback_address: Option<String>,
+    },
+}
+
+/// Action bound to a transport or navigation control button.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ButtonAction {
+    Osc {
+        address: String,
+        #[serde(default)]
+        args: Vec<OscArgValue>,
+        #[serde(default)]
+        off_args: Option<Vec<OscArgValue>>,
+        #[serde(default)]
+        mode: TriggerMode,
+        #[serde(default)]
+        feedback_address: Option<String>,
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+        #[serde(default)]
+        led_mode_active: LedMode,
+    },
+    Cc {
+        #[serde(default = "default_channel")]
+        channel: u8,
+        cc: u8,
+        #[serde(default)]
+        mode: TriggerMode,
+        #[serde(default = "default_cc_on")]
+        on_value: u8,
+        #[serde(default)]
+        off_value: u8,
+        #[serde(default)]
+        color_idle: Color,
+        #[serde(default = "default_active_color")]
+        color_active: Color,
+        #[serde(default)]
+        led_mode_active: LedMode,
+    },
+    NextBank,
+    PrevBank,
+    BankSelect {
+        target_bank: String,
+    },
+    NextProfile,
+    PrevProfile,
+    ProfileSelect {
+        target_profile: String,
+    },
+}
+
+fn default_hardware_match() -> Vec<String> {
+    vec!["Launchkey Mini MK3".to_string(), "DAW".to_string()]
+}
+
+fn default_virtual_out_name() -> String {
+    "lkmini-daemon Out".to_string()
+}
+
+fn default_virtual_in_name() -> String {
+    "lkmini-daemon Clock/In".to_string()
+}
+
+const fn default_poll_interval_ms() -> u64 {
+    1000
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_osc_listen() -> String {
+    "127.0.0.1:9000".to_string()
+}
+
+fn default_osc_target() -> String {
+    "127.0.0.1:8000".to_string()
+}
+
+const fn default_channel() -> u8 {
+    1
+}
+
+const fn default_fixed_velocity() -> u8 {
+    100
+}
+
+const fn default_cc_on() -> u8 {
+    127
+}
+
+const fn default_active_color() -> Color {
+    Color(21) // bright green
+}
+
+const fn default_osc_max() -> f32 {
+    1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn parse_example_reaper_toml() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/reaper.toml");
+        let cfg = Config::load(&path).expect("examples/reaper.toml must parse and validate");
+        assert!(cfg.profiles.contains_key("reaper"));
+    }
+
+    #[test]
+    fn parse_example_renoise_toml() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/renoise.toml");
+        let cfg = Config::load(&path).expect("examples/renoise.toml must parse and validate");
+        assert!(cfg.profiles.contains_key("renoise"));
+    }
+
+    #[test]
+    fn reject_invalid_pad_and_channel() {
+        let bad_pad = r#"
+[profiles.test]
+[[profiles.test.banks]]
+name = "b1"
+[[profiles.test.banks.pads]]
+pad = 16
+type = "note"
+channel = 1
+note = 60
+"#;
+        assert!(Config::parse_str(bad_pad, Path::new("inline")).is_err());
+
+        let bad_channel = r#"
+[profiles.test]
+[[profiles.test.banks]]
+name = "b1"
+[[profiles.test.banks.pads]]
+pad = 0
+type = "note"
+channel = 17
+note = 60
+"#;
+        assert!(Config::parse_str(bad_channel, Path::new("inline")).is_err());
+
+        let bad_bank_ref = r#"
+[profiles.test]
+[[profiles.test.banks]]
+name = "b1"
+[[profiles.test.banks.pads]]
+pad = 0
+type = "bank_select"
+target_bank = "nonexistent"
+"#;
+        assert!(Config::parse_str(bad_bank_ref, Path::new("inline")).is_err());
+    }
+}

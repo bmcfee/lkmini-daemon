@@ -1,0 +1,16 @@
+[Unit]
+Description=Novation Launchkey Mini MK3 MIDI/OSC Daemon
+Documentation=https://github.com/bmcfee/lkmini-daemon
+After=sound.target pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/lkmini-daemon --config %h/.config/lkmini-daemon/config.toml
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=5
+Environment=RUST_LOG=lkmini_daemon=info
+
+[Install]
+WantedBy=default.target
