@@ -2,11 +2,12 @@ use clap::Parser;
 use crossbeam_channel::Sender;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -181,6 +182,7 @@ fn cmd_dump_daw(cli: &Cli) -> Result<()> {
                     .join(" ");
                 let decoded = decode_daw_message(&bytes, &button_map);
                 println!("[{hex:<11}]  {decoded}");
+                let _ = std::io::stdout().flush();
             }
             Event::Shutdown => break,
             _ => {}
@@ -192,13 +194,27 @@ fn cmd_dump_daw(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+struct SignalGuard {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 fn spawn_signal_handler(
     event_tx: Sender<Event>,
     shutdown: Arc<AtomicBool>,
-) -> Result<signal_hook::iterator::Handle> {
+) -> Result<SignalGuard> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     let handle = signals.handle();
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("signal-handler".to_string())
         .spawn(move || {
             if let Some(sig) = signals.forever().next() {
@@ -207,5 +223,8 @@ fn spawn_signal_handler(
                 let _ = event_tx.send(Event::Shutdown);
             }
         })?;
-    Ok(handle)
+    Ok(SignalGuard {
+        handle,
+        thread: Some(thread),
+    })
 }

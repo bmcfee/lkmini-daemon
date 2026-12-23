@@ -14,12 +14,9 @@ use crate::osc::OscSink;
 use crate::protocol::{
     decode_daw_message, encode_pad_layout, encode_pot_mode, is_realtime_clock, note_to_session_pad,
     ButtonMap, ControlButton, DawMessage, LedCache, LedMode, LedState, PadLayout, PotMode,
-    DAW_MODE_ENTER, DAW_MODE_EXIT, PAD_COUNT,
+    DAW_MODE_ENTER, DAW_MODE_EXIT, MAX_CHORD_NOTES, PAD_COUNT,
 };
 use crate::soft_takeover::SoftTakeoverEngine;
-
-/// Maximum number of simultaneous chord notes tracked inline per pad without heap allocation.
-const MAX_INLINE_CHORD_NOTES: usize = 8;
 
 /// Events processed by the central single-threaded router.
 #[derive(Debug, Clone)]
@@ -35,7 +32,7 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, Default)]
 struct ActivePadNotes {
     channel_0idx: u8,
-    notes: [u8; MAX_INLINE_CHORD_NOTES],
+    notes: [u8; MAX_CHORD_NOTES],
     len: u8,
 }
 
@@ -52,7 +49,7 @@ impl ActivePadNotes {
 
     fn set_slice(&mut self, channel_0idx: u8, notes: &[u8]) {
         self.channel_0idx = channel_0idx;
-        let count = notes.len().min(MAX_INLINE_CHORD_NOTES);
+        let count = notes.len().min(MAX_CHORD_NOTES);
         self.notes[..count].copy_from_slice(&notes[..count]);
         self.len = count as u8;
     }
@@ -423,6 +420,7 @@ impl Router {
         if pad_idx >= PAD_COUNT {
             return;
         }
+        let was_pressed = self.pad_pressed[pad_idx];
         self.pad_pressed[pad_idx] = false;
 
         // Always release any notes originally triggered by this pad (prevents stuck notes across bank switches).
@@ -435,8 +433,14 @@ impl Router {
             self.active_pad_notes[pad_idx].clear();
         }
 
+        // If a bank or profile switch cleared `pad_pressed`, do not fire release actions on the new bank.
+        if !was_pressed {
+            return;
+        }
+
+        let profile_idx = self.active_profile_idx;
         let bank_idx = self.active_bank_idx;
-        let profile_name = &self.profile_names[self.active_profile_idx];
+        let profile_name = &self.profile_names[profile_idx];
         let bank = &self.config.profiles[profile_name].banks[bank_idx];
         let Some(entry) = bank.pads.iter().find(|e| e.pad == pad) else {
             return;
@@ -468,8 +472,14 @@ impl Router {
                 off_args,
                 mode: TriggerMode::Momentary,
                 color_idle,
+                color_active,
+                led_mode_active,
                 ..
             } => {
+                let feedback_active = self.pad_toggles[profile_idx][bank_idx][pad_idx];
+                let idle = color_idle.index();
+                let active = color_active.index();
+                let active_mode = *led_mode_active;
                 if let Some(oa) = off_args {
                     let osc_msg = OscMessage {
                         addr: address.clone(),
@@ -479,8 +489,11 @@ impl Router {
                         warn!(error = %err, "failed to send momentary release OSC message");
                     }
                 }
-                let idle = color_idle.index();
-                self.write_pad_led(pad, LedMode::Solid, idle, midi);
+                if feedback_active {
+                    self.write_pad_led(pad, active_mode, active, midi);
+                } else {
+                    self.write_pad_led(pad, LedMode::Solid, idle, midi);
+                }
             }
             PadAction::Cc {
                 mode: TriggerMode::Toggle,
@@ -603,7 +616,25 @@ impl Router {
                                 args: convert_osc_args(&oa),
                             });
                         }
-                        self.write_button_led(button, LedMode::Solid, color_idle.index(), midi);
+                        let feedback_active = self.button_toggles[profile_idx]
+                            .get(&button)
+                            .copied()
+                            .unwrap_or(false);
+                        if feedback_active {
+                            self.write_button_led(
+                                button,
+                                led_mode_active,
+                                color_active.index(),
+                                midi,
+                            );
+                        } else {
+                            self.write_button_led(
+                                button,
+                                LedMode::Solid,
+                                color_idle.index(),
+                                midi,
+                            );
+                        }
                     }
                 }
                 TriggerMode::Toggle => {
@@ -955,6 +986,7 @@ impl Router {
         if next_idx == self.active_bank_idx {
             return;
         }
+        self.pad_pressed = [false; PAD_COUNT];
         self.active_bank_idx = next_idx;
         info!(
             profile = %self.active_profile_name(),
@@ -985,6 +1017,7 @@ impl Router {
             return;
         }
         self.release_all_active_notes(midi);
+        self.pad_pressed = [false; PAD_COUNT];
         self.active_profile_idx = next_idx;
         let profile = &self.config.profiles[&self.profile_names[next_idx]];
         self.active_bank_idx = profile.initial_bank_index();
@@ -1634,5 +1667,166 @@ max = 127
         assert!(midi
             .hw
             .contains(&encode_pad_led(2, LedMode::Flashing, 5).unwrap().to_vec()));
+    }
+
+    #[test]
+    fn momentary_osc_release_preserves_daw_feedback_led() {
+        let toml = r#"
+default_profile = "reaper"
+
+[profiles.reaper]
+default_bank = "main"
+
+[profiles.reaper.buttons.play]
+type = "osc"
+address = "/play"
+args = [1.0]
+mode = "momentary"
+feedback_address = "/play"
+color_idle = 23
+color_active = 21
+
+[[profiles.reaper.banks]]
+name = "main"
+
+[[profiles.reaper.banks.pads]]
+pad = 0
+type = "osc"
+address = "/record"
+args = [1.0]
+mode = "momentary"
+feedback_address = "/record"
+color_idle = 7
+color_active = 5
+led_mode_active = "flashing"
+"#;
+        let cfg = Config::parse_str(toml, Path::new("feedback.toml")).unwrap();
+        let mut router = Router::new(cfg, "reaper").unwrap();
+        let mut midi = MockMidi::default();
+        let mut osc = MockOsc::default();
+
+        assert!(router
+            .handle_event(Event::DeviceConnected, &mut midi, &mut osc)
+            .is_continue());
+        midi.hw.clear();
+
+        // Press Play button (Ch 16 CC 115 = 127), receive DAW feedback /play 1.0, then release Play
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xBF, 115, 127]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(router
+            .handle_event(
+                Event::OscIn(OscMessage {
+                    addr: "/play".to_string(),
+                    args: vec![OscType::Float(1.0)],
+                }),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        midi.hw.clear();
+
+        // Releasing Play button must NOT revert LED to idle (23) while DAW feedback is active
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xBF, 115, 0]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(
+            midi.hw.is_empty(),
+            "Play LED was unexpectedly overwritten on button release: {:?}",
+            midi.hw
+        );
+
+        // Same check for momentary OSC Pad 0 with flashing feedback LED
+        let pad0_note = session_pad_to_note(0).unwrap();
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0x90, pad0_note, 127]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(router
+            .handle_event(
+                Event::OscIn(OscMessage {
+                    addr: "/record".to_string(),
+                    args: vec![OscType::Float(1.0)],
+                }),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        midi.hw.clear();
+
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0x80, pad0_note, 0]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(
+            midi.hw.is_empty(),
+            "Record pad LED was unexpectedly overwritten on pad release: {:?}",
+            midi.hw
+        );
+    }
+
+    #[test]
+    fn bank_switch_pad_release_does_not_trigger_new_bank_action() {
+        let toml = r#"
+default_profile = "test"
+
+[profiles.test]
+default_bank = "a"
+
+[[profiles.test.banks]]
+name = "a"
+
+[[profiles.test.banks.pads]]
+pad = 7
+type = "bank_select"
+target_bank = "b"
+color_idle = 47
+color_active = 45
+
+[[profiles.test.banks]]
+name = "b"
+
+[[profiles.test.banks.pads]]
+pad = 7
+type = "cc"
+channel = 1
+cc = 64
+mode = "momentary"
+on_value = 127
+off_value = 0
+color_idle = 9
+color_active = 21
+"#;
+        let cfg = Config::parse_str(toml, Path::new("bank_switch.toml")).unwrap();
+        let mut router = Router::new(cfg, "test").unwrap();
+        let mut midi = MockMidi::default();
+        let mut osc = MockOsc::default();
+
+        assert!(router
+            .handle_event(Event::DeviceConnected, &mut midi, &mut osc)
+            .is_continue());
+        midi.hw.clear();
+        midi.virt.clear();
+
+        // Press Pad 7 on bank "a" -> switches to bank "b"; Pad 7 on bank "b" should paint idle (9), not active (21)
+        let pad7_note = session_pad_to_note(7).unwrap();
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0x90, pad7_note, 127]), &mut midi, &mut osc)
+            .is_continue());
+        assert_eq!(router.active_bank_name(), "b");
+        assert!(midi
+            .hw
+            .contains(&encode_pad_led(7, LedMode::Solid, 9).unwrap().to_vec()));
+        assert!(!midi
+            .hw
+            .contains(&encode_pad_led(7, LedMode::Solid, 21).unwrap().to_vec()));
+
+        // Releasing Pad 7 must NOT emit bank "b"'s momentary CC 64 = 0
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0x80, pad7_note, 0]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(
+            midi.virt.is_empty(),
+            "Spurious CC emitted on new bank release: {:?}",
+            midi.virt
+        );
     }
 }

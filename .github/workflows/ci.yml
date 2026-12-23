@@ -41,13 +41,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run unit tests
-        run: cargo test --all-targets
+        run: cargo test --all-targets --locked
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Smoke-test CLI
         run: ./target/release/lkmini-daemon --help

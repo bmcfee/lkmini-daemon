@@ -8,7 +8,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::config::MidiConfig;
 use crate::error::{DaemonError, Result};
-use crate::protocol::DAW_MODE_EXIT;
+use crate::protocol::{DAW_MODE_ENTER, DAW_MODE_EXIT};
 use crate::router::Event;
 
 /// Trait abstraction for outbound MIDI messages so the router can be unit-tested without ALSA.
@@ -127,7 +127,13 @@ impl HardwareOut {
     pub fn send(&mut self, msg: &[u8]) -> Result<()> {
         self.conn
             .send(msg)
-            .map_err(|e| DaemonError::MidiSend(e.to_string()))
+            .map_err(|e| DaemonError::MidiSend(e.to_string()))?;
+        if msg == DAW_MODE_EXIT {
+            self.daw_mode_exited = true;
+        } else if msg == DAW_MODE_ENTER {
+            self.daw_mode_exited = false;
+        }
+        Ok(())
     }
 
     /// Explicitly transmit DAW mode exit `[0x9F, 0x0C, 0x00]`.
@@ -135,7 +141,10 @@ impl HardwareOut {
         if !self.daw_mode_exited {
             self.daw_mode_exited = true;
             if let Err(err) = self.conn.send(&DAW_MODE_EXIT) {
-                debug!(error = %err, "failed to send DAW_MODE_EXIT (device may already be disconnected)");
+                debug!(
+                    error = %err,
+                    "failed to send DAW_MODE_EXIT (device may already be disconnected)"
+                );
             } else {
                 info!(port = %self.port_name, "sent DAW mode exit [9F 0C 00]");
             }
@@ -278,6 +287,22 @@ pub fn start_midi_subsystem(
     Ok((sink, guard))
 }
 
+fn port_names_in(midi_in: &MidiInput) -> Vec<String> {
+    midi_in
+        .ports()
+        .iter()
+        .filter_map(|p| midi_in.port_name(p).ok())
+        .collect()
+}
+
+fn port_names_out(midi_out: &MidiOutput) -> Vec<String> {
+    midi_out
+        .ports()
+        .iter()
+        .filter_map(|p| midi_out.port_name(p).ok())
+        .collect()
+}
+
 fn run_hotplug_monitor(
     cfg: MidiConfig,
     port_override: Option<String>,
@@ -289,21 +314,42 @@ fn run_hotplug_monitor(
     let mut hw_in_conn: Option<(MidiInputConnection<()>, String)> = None;
     let mut logged_waiting = false;
 
+    // Keep persistent ALSA probe clients so periodic hotplug checks do not churn
+    // ALSA sequencer client start/exit events across PipeWire/JACK/DAWs.
+    let probe_in = match MidiInput::new("lkmini-daemon-probe-in") {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(error = %err, "failed to create MIDI input probe client");
+            return;
+        }
+    };
+    let probe_out = match MidiOutput::new("lkmini-daemon-probe-out") {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(error = %err, "failed to create MIDI output probe client");
+            return;
+        }
+    };
+
+    let ignore = [
+        cfg.virtual_out_name.as_str(),
+        cfg.virtual_in_name.as_str(),
+        "lkmini-daemon",
+    ];
+
     loop {
+        let in_names = port_names_in(&probe_in);
+        let out_names = port_names_out(&probe_out);
+
         if let Some((_, ref in_name)) = hw_in_conn {
-            // Connected: verify port is still present in ALSA and output hasn't dropped.
-            let out_alive = hardware_out.lock().is_ok_and(|g| g.is_some());
-            let still_present = out_alive
-                && list_ports()
-                    .map(|(ins, outs)| {
-                        let out_name = hardware_out
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().map(|h| h.port_name().to_string()));
-                        ins.iter().any(|n| n == in_name)
-                            && out_name.is_some_and(|on| outs.iter().any(|n| n == &on))
-                    })
-                    .unwrap_or(false);
+            // Connected: verify both ports remain present in ALSA and output hasn't dropped.
+            let out_name = hardware_out
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|h| h.port_name().to_string()));
+            let still_present = out_name.is_some_and(|on| {
+                in_names.iter().any(|n| n == in_name) && out_names.iter().any(|n| n == &on)
+            });
 
             if !still_present {
                 warn!(port = %in_name, "Launchkey Mini MK3 Port 2 disconnected");
@@ -318,30 +364,48 @@ fn run_hotplug_monitor(
                 let _ = event_tx.send(Event::DeviceDisconnected);
             }
         } else {
-            // Disconnected: attempt to discover and bind hardware Port 2.
-            match try_connect_hardware(&cfg, port_override.as_deref(), event_tx.clone()) {
-                Ok((in_conn, hw_out, in_name)) => {
-                    info!(
-                        in_port = %in_name,
-                        out_port = %hw_out.port_name(),
-                        "connected to Launchkey Mini MK3 Port 2"
-                    );
-                    if let Ok(mut g) = hardware_out.lock() {
-                        *g = Some(hw_out);
+            // Disconnected: probe with persistent clients before opening connection clients.
+            let found_in = find_hardware_port_index(
+                &in_names,
+                port_override.as_deref(),
+                &cfg.hardware_port_match,
+                &ignore,
+            );
+            let found_out = find_hardware_port_index(
+                &out_names,
+                port_override.as_deref(),
+                &cfg.hardware_port_match,
+                &ignore,
+            );
+
+            if found_in.is_some() && found_out.is_some() {
+                match try_connect_hardware(&cfg, port_override.as_deref(), event_tx.clone()) {
+                    Ok((in_conn, hw_out, in_name)) => {
+                        info!(
+                            in_port = %in_name,
+                            out_port = %hw_out.port_name(),
+                            "connected to Launchkey Mini MK3 Port 2"
+                        );
+                        if let Ok(mut g) = hardware_out.lock() {
+                            *g = Some(hw_out);
+                        }
+                        hw_in_conn = Some((in_conn, in_name));
+                        logged_waiting = false;
+                        let _ = event_tx.send(Event::DeviceConnected);
                     }
-                    hw_in_conn = Some((in_conn, in_name));
-                    logged_waiting = false;
-                    let _ = event_tx.send(Event::DeviceConnected);
-                }
-                Err(DaemonError::PortNotFound(_)) => {
-                    if !logged_waiting {
-                        info!("waiting for Launchkey Mini MK3 Port 2...");
-                        logged_waiting = true;
+                    Err(DaemonError::PortNotFound(_)) => {
+                        if !logged_waiting {
+                            info!("waiting for Launchkey Mini MK3 Port 2...");
+                            logged_waiting = true;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "error connecting to Launchkey Mini MK3 Port 2");
                     }
                 }
-                Err(err) => {
-                    warn!(error = %err, "error probing Launchkey Mini MK3 Port 2");
-                }
+            } else if !logged_waiting {
+                info!("waiting for Launchkey Mini MK3 Port 2...");
+                logged_waiting = true;
             }
         }
 
@@ -374,8 +438,13 @@ pub fn try_connect_hardware(
         .iter()
         .map(|p| midi_in.port_name(p).unwrap_or_default())
         .collect();
-    let in_idx = find_hardware_port_index(&in_names, port_override, &cfg.hardware_port_match, &ignore)
-        .ok_or_else(|| {
+    let in_idx = find_hardware_port_index(
+        &in_names,
+        port_override,
+        &cfg.hardware_port_match,
+        &ignore,
+    )
+    .ok_or_else(|| {
             DaemonError::PortNotFound(format!(
                 "input port matching {:?} (override={port_override:?})",
                 cfg.hardware_port_match

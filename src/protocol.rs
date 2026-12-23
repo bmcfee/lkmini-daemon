@@ -31,6 +31,8 @@ pub const POT_CC_END: u8 = 0x1C; // 28
 pub const POT_COUNT: usize = 8;
 /// Total number of hardware pads.
 pub const PAD_COUNT: usize = 16;
+/// Maximum number of simultaneous notes permitted in a single chord pad.
+pub const MAX_CHORD_NOTES: usize = 16;
 
 /// Session pad top row (pads 0..=7) note range: 96..=103 (`0x60..=0x67`).
 pub const SESSION_TOP_ROW_START: u8 = 0x60;

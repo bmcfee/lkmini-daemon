@@ -101,20 +101,35 @@ Press `Ctrl+C` to stop cleanly and exit DAW mode.
 
 ## DAW Setup
 
-### REAPER
+### REAPER (7.x)
 
 The [examples/reaper.toml](examples/reaper.toml) config targets REAPER's built-in `Default.ReaperOSC` pattern and includes a 16-pad GM drum bank (`drums`), a C-minor chord and articulation keyswitch bank (`keys_keyswitches`), an OSC mixer bank (`mixer`), and pot banks for `device` (FX params), `volume`, `pan`, `send_a`, and `send_b`.
 
-1. **OSC**: Open **Preferences -> Control/OSC/web -> Add -> OSC (Open Sound Control)**:
-   - Pattern config: `Default`
-   - Mode: `Configure device IP+local port`
-   - Local listen port (REAPER receives): `8000` (matches `osc.target_addr`)
-   - Device port (REAPER sends feedback): `9000` (matches `osc.listen_addr`)
-2. **MIDI**: Open **Preferences -> Audio -> MIDI Devices**:
-   - Enable `Launchkey Mini MK3 MIDI` (Port 1) for keyboard/pitch/mod/arp.
-   - Enable `lkmini-daemon Out` for pad drums, chords, keyswitches, and CCs.
-   - Leave `Launchkey Mini MK3 DAW` (Port 2) disabled in REAPER so `lkmini-daemon` owns it exclusively.
-   - Optional: Enable MIDI clock output to `lkmini-daemon Clock/In` to tempo-sync flashing LEDs.
+Start `lkmini-daemon` **before** opening REAPER (or click **Reset all MIDI devices** in REAPER after starting it) so REAPER discovers the virtual ALSA ports.
+
+1. **OSC**: Open **Options -> Preferences -> Control/OSC/web -> Add**, set **Control surface mode** to **OSC (Open Sound Control)**:
+   - **Pattern config**: `Default`
+   - **Mode**: `Configure device IP+local port`
+   - Check **Receive on port**: `8000` (matches `osc.target_addr` in `config.toml`)
+   - Check **Send to port**: `9000` (matches `osc.listen_addr` in `config.toml`)
+   - **Device IP**: `127.0.0.1`
+   - Optional: Check **Allow binding messages to REAPER actions and FX learn** if you want to bind OSC controls via REAPER's **Param -> Learn**.
+2. **MIDI Inputs**: Open **Options -> Preferences -> Audio -> MIDI Inputs**:
+   - Right-click `Launchkey Mini MK3 MIDI` (Port 1) and enable input (for keyboard, pitch/mod, arp, and Custom-mode knobs).
+   - Right-click `lkmini-daemon Out` and enable input (for pad drums, chords, keyswitches, and daemon-emitted MIDI CCs). Also enable control messages if you map CCs to REAPER actions.
+   - Leave `Launchkey Mini MK3 DAW` (Port 2) **disabled** in REAPER so `lkmini-daemon` owns it exclusively.
+3. **MIDI Outputs** (optional, for tempo-synced flashing LEDs): Open **Options -> Preferences -> Audio -> MIDI Outputs**:
+   - Right-click `lkmini-daemon Clock/In` and enable output + **Send clock to this device**.
+
+> [!TIP]
+> **Using Synth Plugin MIDI Learn (e.g., Vital, Surge, Diva) While the Daemon Is Running**
+>
+> When `lkmini-daemon` enters DAW mode, the Launchkey Mini MK3 switches its 8 rotary pots into `Device` mode (Port 2), which [examples/reaper.toml](examples/reaper.toml) routes to **REAPER OSC** (`/fxparam/1..8/value`) rather than track MIDI CCs. A synth plugin's built-in **Learn MIDI Assignment** (such as Vital's right-click MIDI Learn) only listens to MIDI CCs on the track input, so it will not see DAW-mode OSC knobs.
+>
+> You have three ways to control plugins:
+> 1. **Switch the hardware pots to Custom mode (`Shift` + `Custom` pot pad)**: The 8 knobs immediately transmit MIDI CCs (default CC 21–28 on Ch 1) directly on Port 1 (`Launchkey Mini MK3 MIDI`) into Vital's MIDI Learn, while all DAW pads, transport buttons, and LEDs stay active on Port 2. (You can also set `default_pot_mode = "custom"` in your profile if you prefer Custom pots on startup.)
+> 2. **Map a daemon pot bank to MIDI CCs (`type = "cc"`)**: Route knobs through `lkmini-daemon Out` with soft takeover enabled, and set the plugin track's MIDI input to **All MIDI Inputs** (or `lkmini-daemon Out`).
+> 3. **Use REAPER's own FX Learn**: In REAPER's plugin wrapper, click **Param -> FX parameter list -> Learn...** (with **Allow binding messages to REAPER actions and FX learn** enabled in REAPER's OSC settings) to bind DAW-mode OSC knobs directly.
 
 ### Renoise
 

@@ -59,10 +59,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --all-targets
+        run: cargo test --all-targets --locked
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package tarball and Debian package
         shell: bash
@@ -118,7 +118,7 @@ jobs:
             "dist/lkmini-daemon_${VERSION}_${DEB_ARCH}.deb"
 
           # 3. Checksums
-          (cd dist && sha256sum * > "SHA256SUMS-${TARGET}.txt")
+          (cd dist && sha256sum *.tar.gz *.deb > "SHA256SUMS-${TARGET}.txt")
 
       - name: Upload packaged artifacts
         uses: actions/upload-artifact@v4

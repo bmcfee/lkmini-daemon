@@ -3,12 +3,13 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::error::{DaemonError, Result};
 use crate::protocol::{
-    named_palette_color, ButtonAddress, ButtonMap, ControlButton, LedMode, PotMode, PAD_COUNT,
-    POT_COUNT,
+    named_palette_color, ButtonAddress, ButtonMap, ControlButton, LedMode, PotMode,
+    MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
 };
 use crate::soft_takeover::TakeoverMode;
 
@@ -185,6 +186,21 @@ impl Config {
             }
         }
 
+        if self.osc.enabled {
+            self.osc.listen_addr.parse::<SocketAddr>().map_err(|e| {
+                DaemonError::ConfigValidation(format!(
+                    "invalid osc.listen_addr '{}': {e}",
+                    self.osc.listen_addr
+                ))
+            })?;
+            self.osc.target_addr.parse::<SocketAddr>().map_err(|e| {
+                DaemonError::ConfigValidation(format!(
+                    "invalid osc.target_addr '{}': {e}",
+                    self.osc.target_addr
+                ))
+            })?;
+        }
+
         for (btn, ov) in &self.midi.button_overrides {
             validate_channel(ov.channel, &format!("midi.button_overrides.{btn}"))?;
             validate_u7(ov.cc, &format!("midi.button_overrides.{btn}.cc"))?;
@@ -336,6 +352,12 @@ impl Config {
                 if notes.is_empty() {
                     return Err(DaemonError::ConfigValidation(format!(
                         "{ctx}: chord must contain at least one note"
+                    )));
+                }
+                if notes.len() > MAX_CHORD_NOTES {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: chord has {} notes, maximum supported is {MAX_CHORD_NOTES}",
+                        notes.len()
                     )));
                 }
                 for &n in notes {
@@ -581,7 +603,9 @@ impl ProfileConfig {
     pub fn resolve_pot_bank(&self, pot_mode: PotMode, pad_bank_name: &str) -> Option<usize> {
         self.pot_banks
             .iter()
-            .position(|pb| pb.pot_mode == Some(pot_mode) && pb.pad_bank.as_deref() == Some(pad_bank_name))
+            .position(|pb| {
+                pb.pot_mode == Some(pot_mode) && pb.pad_bank.as_deref() == Some(pad_bank_name)
+            })
             .or_else(|| {
                 self.pot_banks
                     .iter()
@@ -590,7 +614,9 @@ impl ProfileConfig {
             .or_else(|| {
                 self.pot_banks
                     .iter()
-                    .position(|pb| pb.pot_mode.is_none() && pb.pad_bank.as_deref() == Some(pad_bank_name))
+                    .position(|pb| {
+                        pb.pot_mode.is_none() && pb.pad_bank.as_deref() == Some(pad_bank_name)
+                    })
             })
             .or_else(|| {
                 self.pot_banks
@@ -942,5 +968,29 @@ type = "bank_select"
 target_bank = "nonexistent"
 "#;
         assert!(Config::parse_str(bad_bank_ref, Path::new("inline")).is_err());
+
+        let bad_osc_addr = r#"
+[osc]
+enabled = true
+listen_addr = "not-an-ip"
+target_addr = "127.0.0.1:8000"
+
+[profiles.test]
+[[profiles.test.banks]]
+name = "b1"
+"#;
+        assert!(Config::parse_str(bad_osc_addr, Path::new("inline")).is_err());
+
+        let oversized_chord = r#"
+[profiles.test]
+[[profiles.test.banks]]
+name = "b1"
+[[profiles.test.banks.pads]]
+pad = 0
+type = "chord"
+channel = 1
+notes = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64]
+"#;
+        assert!(Config::parse_str(oversized_chord, Path::new("inline")).is_err());
     }
 }

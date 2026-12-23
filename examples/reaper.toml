@@ -1,17 +1,25 @@
 # Example lkmini-daemon configuration for REAPER (Default.ReaperOSC)
 #
-# In REAPER:
-#   Preferences -> Control/OSC/web -> Add -> OSC (Open Sound Control)
+# In REAPER (7.x):
+#   Options -> Preferences -> Control/OSC/web -> Add -> OSC (Open Sound Control)
 #   - Pattern config: Default
 #   - Mode: Configure device IP+local port
-#   - Local listen port (REAPER receives): 8000  (matches osc.target_addr)
-#   - Device port (REAPER sends feedback): 9000  (matches osc.listen_addr)
-#   - Enable "Allow binding messages to REAPER actions and FX learn" as desired.
+#   - [x] Receive on port: 8000  (matches osc.target_addr)
+#   - [x] Send to port: 9000     (matches osc.listen_addr)
+#   - Device IP: 127.0.0.1
+#   - Optional: [x] Allow binding messages to REAPER actions and FX learn
 #
-# MIDI routing in REAPER:
-#   - Enable "Launchkey Mini MK3 MIDI" (Port 1) for keyboard/pitch/mod/arp directly.
+# MIDI routing in REAPER (7.x):
+#   Options -> Preferences -> Audio -> MIDI Inputs:
+#   - Enable "Launchkey Mini MK3 MIDI" (Port 1) for keyboard/pitch/mod/arp and Custom-mode pots.
 #   - Enable "lkmini-daemon Out" for pad drums, chords, keyswitches, and MIDI CCs.
-#   - Optional: Send MIDI clock to "lkmini-daemon Clock/In" to tempo-sync flashing LEDs.
+#   - Leave "Launchkey Mini MK3 DAW" (Port 2) disabled.
+#   Options -> Preferences -> Audio -> MIDI Outputs:
+#   - Optional: Enable "lkmini-daemon Clock/In" + "Send clock to this device" for flashing LEDs.
+#
+# Tip for plugin MIDI Learn (e.g. Vital):
+#   Hold Shift + press the Custom pot pad on the Launchkey to send standard MIDI CCs on Port 1
+#   directly to plugin MIDI Learn, or set `default_pot_mode = "custom"` below.
 
 default_profile = "reaper"
 
