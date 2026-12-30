@@ -602,6 +602,21 @@ impl GuiState {
         self.draft_config.profiles.get_mut(&self.active_profile)
     }
 
+    /// Apply the currently selected profile's default bank, pot mode, and pad layout.
+    pub fn apply_profile_defaults(&mut self) {
+        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
+            let b_idx = profile.initial_bank_index();
+            self.active_bank = profile
+                .banks
+                .get(b_idx)
+                .map(|b| b.name.clone())
+                .unwrap_or_default();
+            self.active_pot_mode = profile.default_pot_mode;
+            self.active_pad_layout = profile.default_pad_layout;
+        }
+        self.ensure_valid_selection();
+    }
+
     fn draft_pad_color(&self, pad: u8, include_press: bool) -> Color {
         let idx = usize::from(pad);
         let Some(profile) = self.draft_config.profiles.get(&self.active_profile) else {
@@ -709,26 +724,22 @@ impl GuiState {
 
     /// Primary label and compact technical subtitle for pot `pot` (`0..=7`).
     pub fn pot_labels(&self, pot: u8) -> (String, String) {
+        let prefix = if self.effective_device_model().has_endless_encoders() {
+            "Enc"
+        } else {
+            "Pot"
+        };
+        let default_title = format!("{prefix} {}", pot + 1);
         let Some(profile) = self.draft_config.profiles.get(&self.active_profile) else {
-            return (format!("Pot {}", pot + 1), "Unassigned".to_string());
+            return (default_title, "Unassigned".to_string());
         };
         let Some(pb_idx) = profile.resolve_pot_bank(self.active_pot_mode, &self.active_bank) else {
-            return (format!("Pot {}", pot + 1), "Unassigned".to_string());
+            return (default_title, "Unassigned".to_string());
         };
         let Some(entry) = profile.pot_banks[pb_idx].pots.iter().find(|p| p.pot == pot) else {
-            return (format!("Pot {}", pot + 1), "Unassigned".to_string());
+            return (default_title, "Unassigned".to_string());
         };
-
-        let sub = match &entry.action {
-            PotAction::Cc { channel, cc, .. } => format!("Ch{channel} CC{cc}"),
-            PotAction::Osc { address, .. } => short_osc_label(address),
-        };
-        let title = entry
-            .label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map_or_else(|| format!("Pot {}", pot + 1), ToString::to_string);
-        (title, sub)
+        format_continuous_labels(entry.label.as_deref(), &entry.action, default_title)
     }
 
     /// Primary label and compact technical subtitle for fader `fader` (`0..=8`).
@@ -752,17 +763,7 @@ impl GuiState {
         else {
             return (default_title, "Unassigned".to_string());
         };
-
-        let sub = match &entry.action {
-            PotAction::Cc { channel, cc, .. } => format!("Ch{channel} CC{cc}"),
-            PotAction::Osc { address, .. } => short_osc_label(address),
-        };
-        let title = entry
-            .label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map_or(default_title, ToString::to_string);
-        (title, sub)
+        format_continuous_labels(entry.label.as_deref(), &entry.action, default_title)
     }
 
     /// Short display label for a control button binding.
@@ -788,6 +789,21 @@ impl GuiState {
         }
         fallback.to_string()
     }
+}
+
+fn format_continuous_labels(
+    label: Option<&str>,
+    action: &PotAction,
+    default_title: String,
+) -> (String, String) {
+    let sub = match action {
+        PotAction::Cc { channel, cc, .. } => format!("Ch{channel} CC{cc}"),
+        PotAction::Osc { address, .. } => short_osc_label(address),
+    };
+    let title = label
+        .filter(|s| !s.trim().is_empty())
+        .map_or(default_title, ToString::to_string);
+    (title, sub)
 }
 
 fn short_osc_label(addr: &str) -> String {
@@ -1111,5 +1127,52 @@ mod tests {
             rgb: Some((200, 100, 50)),
         });
         assert_eq!(st.display_pad_rgb(2), (200, 100, 50));
+    }
+
+    #[test]
+    fn apply_profile_defaults_and_model_aware_pot_labels() {
+        let dir = std::env::temp_dir().join(format!("lkmini-gui-profdef-{}", std::process::id()));
+        let mut st = GuiState::new_offline(dir.join("missing.toml"), false);
+
+        // Add a custom profile with distinct default bank, pot mode, and pad layout
+        st.draft_config.profiles.insert(
+            "drum_live".to_string(),
+            ProfileConfig {
+                default_bank: Some("kit_b".to_string()),
+                default_pot_mode: PotMode::Volume,
+                default_pad_layout: PadLayout::Drum,
+                banks: vec![
+                    lkmini_core::config::PadBankConfig {
+                        name: "kit_a".to_string(),
+                        pads: Vec::new(),
+                    },
+                    lkmini_core::config::PadBankConfig {
+                        name: "kit_b".to_string(),
+                        pads: Vec::new(),
+                    },
+                ],
+                pot_banks: Vec::new(),
+                fader_banks: Vec::new(),
+                buttons: std::collections::BTreeMap::new(),
+            },
+        );
+
+        st.active_profile = "drum_live".to_string();
+        st.apply_profile_defaults();
+        assert_eq!(st.active_bank, "kit_b");
+        assert_eq!(st.active_pot_mode, PotMode::Volume);
+        assert_eq!(st.active_pad_layout, PadLayout::Drum);
+
+        // Unassigned pot labels adapt between Pot (MK3) and Enc (MK4)
+        st.offline_preview_model = DeviceModel::Mk3Compact;
+        assert_eq!(
+            st.pot_labels(7),
+            ("Pot 8".to_string(), "Unassigned".to_string())
+        );
+        st.offline_preview_model = DeviceModel::Mk4Compact;
+        assert_eq!(
+            st.pot_labels(7),
+            ("Enc 8".to_string(), "Unassigned".to_string())
+        );
     }
 }

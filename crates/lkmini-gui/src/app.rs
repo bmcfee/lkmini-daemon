@@ -64,7 +64,7 @@ impl LkminiGuiApp {
         self.state.close_palette_picker(&self.client);
         self.state.draft_config = cfg;
         self.state.port_match_buf = None;
-        self.state.ensure_valid_selection();
+        self.state.apply_profile_defaults();
         self.state.refresh_offline_leds();
         self.state.refresh_offline_oled();
         self.state.status_banner = Some((
@@ -157,12 +157,13 @@ impl LkminiGuiApp {
                         }
                     });
                 if self.state.active_profile != prev_profile {
-                    self.state.ensure_valid_selection();
                     if self.state.daemon_connected {
+                        self.state.ensure_valid_selection();
                         self.client.send(GuiToDaemon::SelectProfile(
                             self.state.active_profile.clone(),
                         ));
                     } else {
+                        self.state.apply_profile_defaults();
                         self.state.refresh_offline_leds();
                         self.state.refresh_offline_oled();
                     }

@@ -882,15 +882,7 @@ pub enum PotMode {
 }
 
 impl PotMode {
-    pub const ALL_DAW: [Self; 5] = [
-        Self::Device,
-        Self::Volume,
-        Self::Pan,
-        Self::SendA,
-        Self::SendB,
-    ];
-
-    pub const ALL: [Self; 6] = [
+    pub const ALL_MK3: [Self; 6] = [
         Self::Custom,
         Self::Device,
         Self::Volume,
@@ -898,8 +890,6 @@ impl PotMode {
         Self::SendA,
         Self::SendB,
     ];
-
-    pub const ALL_MK3: [Self; 6] = Self::ALL;
 
     pub const ALL_MK4: [Self; 8] = [
         Self::Device,
@@ -1060,8 +1050,6 @@ impl FaderMode {
         Self::Custom3,
         Self::Custom4,
     ];
-
-    pub const ALL: [Self; 5] = Self::ALL_MK4;
 
     pub const fn to_mk3_byte(self) -> Option<u8> {
         match self {

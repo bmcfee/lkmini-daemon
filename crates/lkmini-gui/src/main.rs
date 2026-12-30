@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
-/// Visual editor and live HUD for `lkmini-daemon` (Novation Launchkey Mini MK3 & Launchkey MK4).
+/// Visual editor and live HUD for `lkmini-daemon` (Novation Launchkey MK3 & MK4).
 #[derive(Debug, Parser)]
 #[command(name = "lkmini-gui", version, about)]
 struct Cli {

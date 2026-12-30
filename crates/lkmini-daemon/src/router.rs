@@ -1648,26 +1648,13 @@ impl Router {
                     }
                 }
 
-                for (pad, state) in pad_led_updates {
-                    self.write_pad_led(pad, state, midi);
-                }
-                for (pot, norm) in updated_active_pots {
-                    if self.connected
-                        && self.device_model.has_endless_encoders()
-                        && !self.active_pot_mode.is_mk4_relative()
-                    {
-                        let hw = (norm.clamp(0.0, 1.0) * 127.0).round().clamp(0.0, 127.0) as u8;
-                        if let Some(bytes) = encode_pot_value_feedback(pot, hw) {
-                            let _ = midi.send_hardware(&bytes);
-                        }
-                    }
-                    self.sync_single_encoder_oled(pot, midi);
-                    self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
-                }
-                for fader in updated_active_faders {
-                    self.sync_single_fader_oled(fader, midi);
-                    self.emit_ipc(&DaemonToGui::FaderUpdate(self.fader_telemetry(fader)));
-                }
+                self.flush_external_feedback(
+                    pad_led_updates,
+                    Vec::new(),
+                    updated_active_pots,
+                    updated_active_faders,
+                    midi,
+                );
             }
             _ => {}
         }
@@ -1800,6 +1787,23 @@ impl Router {
             }
         }
 
+        self.flush_external_feedback(
+            pad_led_updates,
+            btn_led_updates,
+            updated_active_pots,
+            updated_active_faders,
+            midi,
+        );
+    }
+
+    fn flush_external_feedback(
+        &mut self,
+        pad_led_updates: Vec<(u8, LedState)>,
+        btn_led_updates: Vec<(ControlButton, LedState)>,
+        updated_active_pots: Vec<(u8, f32)>,
+        updated_active_faders: Vec<u8>,
+        midi: &mut dyn MidiSink,
+    ) {
         for (pad, state) in pad_led_updates {
             self.write_pad_led(pad, state, midi);
         }
@@ -1807,21 +1811,25 @@ impl Router {
             self.write_button_led(btn, state, midi);
         }
         for (pot, norm) in updated_active_pots {
-            if self.connected
-                && self.device_model.has_endless_encoders()
-                && !self.active_pot_mode.is_mk4_relative()
-            {
-                let hw = (norm.clamp(0.0, 1.0) * 127.0).round().clamp(0.0, 127.0) as u8;
-                if let Some(bytes) = encode_pot_value_feedback(pot, hw) {
-                    let _ = midi.send_hardware(&bytes);
-                }
-            }
+            self.send_mk4_encoder_feedback(pot, norm, midi);
             self.sync_single_encoder_oled(pot, midi);
             self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
         }
         for fader in updated_active_faders {
             self.sync_single_fader_oled(fader, midi);
             self.emit_ipc(&DaemonToGui::FaderUpdate(self.fader_telemetry(fader)));
+        }
+    }
+
+    fn send_mk4_encoder_feedback(&self, pot: u8, norm: f32, midi: &mut dyn MidiSink) {
+        if self.connected
+            && self.device_model.has_endless_encoders()
+            && !self.active_pot_mode.is_mk4_relative()
+        {
+            let hw = (norm.clamp(0.0, 1.0) * 127.0).round().clamp(0.0, 127.0) as u8;
+            if let Some(bytes) = encode_pot_value_feedback(pot, hw) {
+                let _ = midi.send_hardware(&bytes);
+            }
         }
     }
 
@@ -1990,10 +1998,7 @@ impl Router {
         for pot in entries {
             if let Some(st) = self.takeover.state(&(profile_idx, pb_idx), pot) {
                 if let Some(target) = st.target_value {
-                    let hw = (target.clamp(0.0, 1.0) * 127.0).round().clamp(0.0, 127.0) as u8;
-                    if let Some(bytes) = encode_pot_value_feedback(pot, hw) {
-                        let _ = midi.send_hardware(&bytes);
-                    }
+                    self.send_mk4_encoder_feedback(pot, target, midi);
                     self.takeover
                         .sync_external_caught((profile_idx, pb_idx), pot, target);
                 }

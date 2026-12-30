@@ -7,7 +7,8 @@ use lkmini_core::device::{DeviceModel, DeviceModelSetting};
 use lkmini_core::palette::palette_rgb;
 use lkmini_core::presets::{presets_for, OscPresetGroup, OscPresetKind};
 use lkmini_core::protocol::{
-    midi_note_name, ButtonLedKind, ControlButton, LedMode, LedTarget, PadLayout, MAX_CHORD_NOTES,
+    midi_note_name, ButtonAddress, ButtonLedKind, ControlButton, LedMode, LedTarget, PadLayout,
+    MAX_CHORD_NOTES,
 };
 
 use crate::client::IpcClient;
@@ -447,12 +448,12 @@ impl PotScope {
         Self::Global,
     ];
 
-    const fn label(self) -> &'static str {
+    fn label_for(self, mode_noun: &str) -> String {
         match self {
-            Self::PotModeOnly => "Active Pot Mode (all banks)",
-            Self::PotModeAndBank => "Active Pot Mode + Active Bank",
-            Self::BankOnly => "Active Bank (all pot modes)",
-            Self::Global => "Global Fallback",
+            Self::PotModeOnly => format!("Active {mode_noun} Mode (all banks)"),
+            Self::PotModeAndBank => format!("Active {mode_noun} Mode + Active Bank"),
+            Self::BankOnly => format!("Active Bank (all {} modes)", mode_noun.to_lowercase()),
+            Self::Global => "Global Fallback".to_string(),
         }
     }
 }
@@ -462,6 +463,60 @@ enum PotTargetKind {
     Unassigned,
     MidiCc,
     Osc,
+}
+
+fn edit_scope_combo(ui: &mut egui::Ui, scope: &mut PotScope, mode_noun: &str) -> bool {
+    let prev = *scope;
+    egui::ComboBox::from_label("Bank Scope")
+        .selected_text(scope.label_for(mode_noun))
+        .show_ui(ui, |ui| {
+            for s in PotScope::ALL {
+                ui.selectable_value(scope, s, s.label_for(mode_noun));
+            }
+        });
+    *scope != prev
+}
+
+fn edit_takeover_override_combo(
+    ui: &mut egui::Ui,
+    takeover_override: &mut Option<TakeoverMode>,
+    global_mode: TakeoverMode,
+) -> bool {
+    let prev = *takeover_override;
+    let global_lbl = format!("Global ({})", global_mode.display_label());
+    egui::ComboBox::from_label("Soft Takeover")
+        .selected_text(match takeover_override {
+            None => global_lbl.clone(),
+            Some(m) => m.display_label().to_string(),
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(takeover_override, None, &global_lbl);
+            for m in TakeoverMode::ALL {
+                ui.selectable_value(takeover_override, Some(m), m.display_label());
+            }
+        });
+    *takeover_override != prev
+}
+
+fn edit_continuous_target_kind_combo(ui: &mut egui::Ui, selected_kind: &mut PotTargetKind) -> bool {
+    let prev = *selected_kind;
+    let kind_label = |k: PotTargetKind| match k {
+        PotTargetKind::Unassigned => "Unassigned",
+        PotTargetKind::MidiCc => "MIDI CC",
+        PotTargetKind::Osc => "OSC Parameter",
+    };
+    egui::ComboBox::from_label("Target Type")
+        .selected_text(kind_label(*selected_kind))
+        .show_ui(ui, |ui| {
+            for k in [
+                PotTargetKind::Unassigned,
+                PotTargetKind::MidiCc,
+                PotTargetKind::Osc,
+            ] {
+                ui.selectable_value(selected_kind, k, kind_label(k));
+            }
+        });
+    *selected_kind != prev
 }
 
 fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
@@ -502,15 +557,7 @@ fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
         (PotScope::PotModeOnly, None)
     };
 
-    let prev_scope = scope;
-    egui::ComboBox::from_label("Bank Scope")
-        .selected_text(scope.label())
-        .show_ui(ui, |ui| {
-            for s in PotScope::ALL {
-                ui.selectable_value(&mut scope, s, s.label());
-            }
-        });
-    if scope != prev_scope {
+    if edit_scope_combo(ui, &mut scope, "Pot") {
         let pm = match scope {
             PotScope::PotModeOnly | PotScope::PotModeAndBank => Some(state.active_pot_mode),
             PotScope::BankOnly | PotScope::Global => None,
@@ -525,29 +572,7 @@ fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
     }
 
     // Soft-takeover mode override for this pot bank
-    let prev_to = takeover_override;
-    egui::ComboBox::from_label("Soft Takeover")
-        .selected_text(match takeover_override {
-            None => format!(
-                "Global ({})",
-                state.draft_config.takeover.mode.display_label()
-            ),
-            Some(m) => m.display_label().to_string(),
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(
-                &mut takeover_override,
-                None,
-                format!(
-                    "Global ({})",
-                    state.draft_config.takeover.mode.display_label()
-                ),
-            );
-            for m in TakeoverMode::ALL {
-                ui.selectable_value(&mut takeover_override, Some(m), m.display_label());
-            }
-        });
-    if takeover_override != prev_to {
+    if edit_takeover_override_combo(ui, &mut takeover_override, state.draft_config.takeover.mode) {
         let idx = ensure_pot_bank(state, scope);
         if let Some(profile) = state.active_profile_mut() {
             profile.pot_banks[idx].takeover = takeover_override;
@@ -571,19 +596,7 @@ fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
     };
     let mut selected_kind = current_kind;
 
-    egui::ComboBox::from_label("Target Type")
-        .selected_text(match selected_kind {
-            PotTargetKind::Unassigned => "Unassigned",
-            PotTargetKind::MidiCc => "MIDI CC",
-            PotTargetKind::Osc => "OSC Parameter",
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut selected_kind, PotTargetKind::Unassigned, "Unassigned");
-            ui.selectable_value(&mut selected_kind, PotTargetKind::MidiCc, "MIDI CC");
-            ui.selectable_value(&mut selected_kind, PotTargetKind::Osc, "OSC Parameter");
-        });
-
-    if selected_kind != current_kind {
+    if edit_continuous_target_kind_combo(ui, &mut selected_kind) {
         let prev_label = current_entry.as_ref().and_then(|e| e.label.clone());
         let idx = ensure_pot_bank(state, scope);
         let new_entry = match selected_kind {
@@ -657,33 +670,7 @@ fn show_fader_inspector(ui: &mut egui::Ui, fader: u8, state: &mut GuiState) {
         (PotScope::PotModeOnly, None)
     };
 
-    let prev_scope = scope;
-    egui::ComboBox::from_label("Bank Scope")
-        .selected_text(match scope {
-            PotScope::PotModeOnly => "Active Fader Mode (all banks)",
-            PotScope::PotModeAndBank => "Active Fader Mode + Active Bank",
-            PotScope::BankOnly => "Active Bank (all fader modes)",
-            PotScope::Global => "Global Fallback",
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(
-                &mut scope,
-                PotScope::PotModeOnly,
-                "Active Fader Mode (all banks)",
-            );
-            ui.selectable_value(
-                &mut scope,
-                PotScope::PotModeAndBank,
-                "Active Fader Mode + Active Bank",
-            );
-            ui.selectable_value(
-                &mut scope,
-                PotScope::BankOnly,
-                "Active Bank (all fader modes)",
-            );
-            ui.selectable_value(&mut scope, PotScope::Global, "Global Fallback");
-        });
-    if scope != prev_scope {
+    if edit_scope_combo(ui, &mut scope, "Fader") {
         let fm = match scope {
             PotScope::PotModeOnly | PotScope::PotModeAndBank => Some(state.active_fader_mode),
             PotScope::BankOnly | PotScope::Global => None,
@@ -696,29 +683,7 @@ fn show_fader_inspector(ui: &mut egui::Ui, fader: u8, state: &mut GuiState) {
         return;
     }
 
-    let prev_to = takeover_override;
-    egui::ComboBox::from_label("Soft Takeover")
-        .selected_text(match takeover_override {
-            None => format!(
-                "Global ({})",
-                state.draft_config.takeover.mode.display_label()
-            ),
-            Some(m) => m.display_label().to_string(),
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(
-                &mut takeover_override,
-                None,
-                format!(
-                    "Global ({})",
-                    state.draft_config.takeover.mode.display_label()
-                ),
-            );
-            for m in TakeoverMode::ALL {
-                ui.selectable_value(&mut takeover_override, Some(m), m.display_label());
-            }
-        });
-    if takeover_override != prev_to {
+    if edit_takeover_override_combo(ui, &mut takeover_override, state.draft_config.takeover.mode) {
         let idx = ensure_fader_bank(state, scope);
         if let Some(profile) = state.active_profile_mut() {
             profile.fader_banks[idx].takeover = takeover_override;
@@ -742,19 +707,7 @@ fn show_fader_inspector(ui: &mut egui::Ui, fader: u8, state: &mut GuiState) {
     };
     let mut selected_kind = current_kind;
 
-    egui::ComboBox::from_label("Target Type")
-        .selected_text(match selected_kind {
-            PotTargetKind::Unassigned => "Unassigned",
-            PotTargetKind::MidiCc => "MIDI CC",
-            PotTargetKind::Osc => "OSC Parameter",
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut selected_kind, PotTargetKind::Unassigned, "Unassigned");
-            ui.selectable_value(&mut selected_kind, PotTargetKind::MidiCc, "MIDI CC");
-            ui.selectable_value(&mut selected_kind, PotTargetKind::Osc, "OSC Parameter");
-        });
-
-    if selected_kind != current_kind {
+    if edit_continuous_target_kind_combo(ui, &mut selected_kind) {
         let prev_label = current_entry.as_ref().and_then(|e| e.label.clone());
         let idx = ensure_fader_bank(state, scope);
         let new_entry = match selected_kind {
@@ -1778,11 +1731,16 @@ fn edit_palette_color_row(
 
     if let Color::Rgb(cr, cg, cb) = *color {
         let model = state.effective_device_model();
-        let note = if model.has_rgb_sysex() {
+        let supports_rgb_sysex = model.has_rgb_sysex()
+            && matches!(
+                preview_target,
+                LedTarget::Pad(_) | LedTarget::Button(ButtonAddress { cc: 37..=45, .. })
+            );
+        let note = if supports_rgb_sysex {
             format!("#{cr:02X}{cg:02X}{cb:02X} (native MK4 24-bit RGB)")
         } else {
             format!(
-                "#{cr:02X}{cg:02X}{cb:02X} (MK3 uses nearest palette #{})",
+                "#{cr:02X}{cg:02X}{cb:02X} (hardware uses nearest palette #{})",
                 color.index()
             )
         };

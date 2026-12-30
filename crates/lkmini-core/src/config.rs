@@ -822,52 +822,53 @@ impl ProfileConfig {
     /// 3. `(None, Some(pad_bank_name))`
     /// 4. `(None, None)`
     pub fn resolve_pot_bank(&self, pot_mode: PotMode, pad_bank_name: &str) -> Option<usize> {
-        self.pot_banks
-            .iter()
-            .position(|pb| {
-                pb.pot_mode == Some(pot_mode) && pb.pad_bank.as_deref() == Some(pad_bank_name)
-            })
-            .or_else(|| {
-                self.pot_banks
-                    .iter()
-                    .position(|pb| pb.pot_mode == Some(pot_mode) && pb.pad_bank.is_none())
-            })
-            .or_else(|| {
-                self.pot_banks.iter().position(|pb| {
-                    pb.pot_mode.is_none() && pb.pad_bank.as_deref() == Some(pad_bank_name)
-                })
-            })
-            .or_else(|| {
-                self.pot_banks
-                    .iter()
-                    .position(|pb| pb.pot_mode.is_none() && pb.pad_bank.is_none())
-            })
+        resolve_scoped_bank(
+            &self.pot_banks,
+            pot_mode,
+            pad_bank_name,
+            |pb| pb.pot_mode,
+            |pb| pb.pad_bank.as_deref(),
+        )
     }
 
     /// Resolve the active fader bank index for `(fader_mode, pad_bank_name)` using the same
     /// 4-tier specificity priority as `resolve_pot_bank`.
     pub fn resolve_fader_bank(&self, fader_mode: FaderMode, pad_bank_name: &str) -> Option<usize> {
-        self.fader_banks
-            .iter()
-            .position(|fb| {
-                fb.fader_mode == Some(fader_mode) && fb.pad_bank.as_deref() == Some(pad_bank_name)
-            })
-            .or_else(|| {
-                self.fader_banks
-                    .iter()
-                    .position(|fb| fb.fader_mode == Some(fader_mode) && fb.pad_bank.is_none())
-            })
-            .or_else(|| {
-                self.fader_banks.iter().position(|fb| {
-                    fb.fader_mode.is_none() && fb.pad_bank.as_deref() == Some(pad_bank_name)
-                })
-            })
-            .or_else(|| {
-                self.fader_banks
-                    .iter()
-                    .position(|fb| fb.fader_mode.is_none() && fb.pad_bank.is_none())
-            })
+        resolve_scoped_bank(
+            &self.fader_banks,
+            fader_mode,
+            pad_bank_name,
+            |fb| fb.fader_mode,
+            |fb| fb.pad_bank.as_deref(),
+        )
     }
+}
+
+fn resolve_scoped_bank<T, M: Copy + PartialEq>(
+    banks: &[T],
+    mode: M,
+    pad_bank_name: &str,
+    get_mode: impl Fn(&T) -> Option<M>,
+    get_bank: impl Fn(&T) -> Option<&str>,
+) -> Option<usize> {
+    banks
+        .iter()
+        .position(|b| get_mode(b) == Some(mode) && get_bank(b) == Some(pad_bank_name))
+        .or_else(|| {
+            banks
+                .iter()
+                .position(|b| get_mode(b) == Some(mode) && get_bank(b).is_none())
+        })
+        .or_else(|| {
+            banks
+                .iter()
+                .position(|b| get_mode(b).is_none() && get_bank(b) == Some(pad_bank_name))
+        })
+        .or_else(|| {
+            banks
+                .iter()
+                .position(|b| get_mode(b).is_none() && get_bank(b).is_none())
+        })
 }
 
 /// One 16-pad bank/page.
