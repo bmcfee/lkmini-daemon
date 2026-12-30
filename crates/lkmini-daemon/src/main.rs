@@ -1,10 +1,12 @@
 use clap::Parser;
 use crossbeam_channel::Sender;
 use lkmini_core::config::{default_config_path, Config, MidiConfig};
+use lkmini_core::device::{DeviceModel, DeviceModelSetting, UNIVERSAL_DEVICE_INQUIRY};
 use lkmini_core::error::Result;
 use lkmini_core::ipc::default_socket_path;
 use lkmini_core::protocol::{
-    decode_daw_message, encode_pad_layout, ButtonMap, PadLayout, DAW_MODE_ENTER,
+    decode_daw_message_for_model, encode_pad_layout_for_model, DawMessage, PadLayout,
+    DAW_MODE_ENTER,
 };
 use lkmini_daemon::ipc_server::start_ipc_server;
 use lkmini_daemon::midi::{list_ports, start_midi_subsystem, try_connect_hardware};
@@ -21,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-/// Standalone headless Linux MIDI/OSC daemon for the Novation Launchkey Mini MK3.
+/// Standalone headless Linux MIDI/OSC daemon for Novation Launchkey Mini MK3 & Launchkey MK4.
 #[derive(Debug, Parser)]
 #[command(name = "lkmini-daemon", version, about)]
 struct Cli {
@@ -167,20 +169,19 @@ fn cmd_list_ports() -> Result<()> {
 }
 
 fn cmd_dump_daw(cli: &Cli) -> Result<()> {
-    let (midi_cfg, button_map) = if let Some(path) = &cli.config {
-        let cfg = Config::load(path)?;
-        let map = cfg.build_button_map();
-        (cfg.midi, map)
+    let config_opt = if let Some(path) = &cli.config {
+        Some(Config::load(path)?)
     } else {
         let def_path = default_config_path();
         if def_path.exists() {
-            let cfg = Config::load(&def_path)?;
-            let map = cfg.build_button_map();
-            (cfg.midi, map)
+            Some(Config::load(&def_path)?)
         } else {
-            (MidiConfig::default(), ButtonMap::default())
+            None
         }
     };
+    let midi_cfg = config_opt
+        .as_ref()
+        .map_or_else(MidiConfig::default, |c| c.midi.clone());
 
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<Event>();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -193,13 +194,26 @@ fn cmd_dump_daw(cli: &Cli) -> Result<()> {
     let (_in_conn, mut hw_out, in_name) =
         try_connect_hardware(&midi_cfg, effective_override, event_tx)?;
 
-    println!("Connected to Port 2:");
+    let mut model = midi_cfg
+        .device_model
+        .explicit_model()
+        .or_else(|| DeviceModel::from_port_name(&in_name))
+        .unwrap_or(DeviceModel::MiniMk3);
+    let mut button_map = config_opt.as_ref().map_or_else(
+        || lkmini_core::protocol::ButtonMap::for_model(model),
+        |c| c.build_button_map_for_model(model),
+    );
+
+    println!("Connected to Port 2 ({model}):");
     println!("  IN : {in_name}");
     println!("  OUT: {}", hw_out.port_name());
     println!("Entering DAW mode (Session layout). Press Ctrl+C to exit cleanly.");
 
     hw_out.send(&DAW_MODE_ENTER)?;
-    hw_out.send(&encode_pad_layout(PadLayout::Session))?;
+    if midi_cfg.device_model == DeviceModelSetting::Auto {
+        hw_out.send(&UNIVERSAL_DEVICE_INQUIRY)?;
+    }
+    hw_out.send(&encode_pad_layout_for_model(model, PadLayout::Session))?;
 
     while let Ok(event) = event_rx.recv() {
         match event {
@@ -209,7 +223,17 @@ fn cmd_dump_daw(cli: &Cli) -> Result<()> {
                     .map(|b| format!("{b:02X}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let decoded = decode_daw_message(&bytes, &button_map);
+                let decoded = decode_daw_message_for_model(model, &bytes, &button_map);
+                if let DawMessage::DeviceInquiryReply(detected) = decoded {
+                    if midi_cfg.device_model == DeviceModelSetting::Auto && detected != model {
+                        model = detected;
+                        button_map = config_opt.as_ref().map_or_else(
+                            || lkmini_core::protocol::ButtonMap::for_model(model),
+                            |c| c.build_button_map_for_model(model),
+                        );
+                        println!("Detected hardware model: {model}");
+                    }
+                }
                 println!("[{hex:<11}]  {decoded}");
                 let _ = std::io::stdout().flush();
             }

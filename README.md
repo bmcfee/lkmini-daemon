@@ -1,18 +1,18 @@
 # lkmini-daemon
 
-A standalone Linux MIDI/OSC daemon and visual desktop editor written in Rust for the **Novation Launchkey Mini MK3**, designed for DAW-agnostic control of REAPER, Renoise, and other Linux audio software via ALSA virtual MIDI ports and bidirectional UDP OSC.
+A standalone Linux MIDI/OSC daemon and visual desktop editor written in Rust for the **Novation Launchkey Mini MK3** and **Launchkey MK4** family (Mini 25/37, 25/37, and 49/61/88), designed for DAW-agnostic control of REAPER, Renoise, and other Linux audio software via ALSA virtual MIDI ports and bidirectional UDP OSC.
 
 ## Overview
 
-The Launchkey Mini MK3 exposes two USB MIDI ports on Linux:
+Launchkey MK3 and MK4 devices expose two USB MIDI ports on Linux:
 
-1. **Port 1 (`Launchkey Mini MK3 MIDI`)**: keyboard, pitch/mod touch strips, sustain pedal, hardware arpeggiator, and Custom-mode knobs. `lkmini-daemon` **never touches Port 1**, leaving it directly available to your DAW or synths with zero added latency.
-2. **Port 2 (`Launchkey Mini MK3 DAW`)**: DAW-mode pads, rotary pots, transport/navigation buttons, and RGB LED feedback. `lkmini-daemon` binds exclusively to Port 2, translates controls according to your TOML configuration, and drives RGB pad/button LEDs from local state and DAW feedback.
+1. **Port 1 (`Launchkey ... MIDI`)**: keyboard, pitch/mod wheels or strips, sustain pedal, hardware arpeggiator, and Custom-mode controls. `lkmini-daemon` **never touches Port 1**, leaving it directly available to your DAW or synths with zero added latency.
+2. **Port 2 (`Launchkey ... DAW`)**: DAW-mode pads, rotary pots/encoders, faders (49/61/88), transport/navigation buttons, RGB/monochrome LEDs, and MK4 OLED display feedback. `lkmini-daemon` binds exclusively to Port 2, translates controls according to your TOML configuration, and drives LEDs and OLED text from local state and DAW feedback.
 
 ```mermaid
 flowchart LR
-    HW1["Launchkey Mini MK3 Port 1 (MIDI)"] --> DAW["DAW / Synth (REAPER, Renoise, etc.)"]
-    HW2["Launchkey Mini MK3 Port 2 (DAW)"] <--> Daemon["lkmini-daemon"]
+    HW1["Launchkey Port 1 (MIDI)"] --> DAW["DAW / Synth (REAPER, Renoise, etc.)"]
+    HW2["Launchkey Port 2 (DAW)"] <--> Daemon["lkmini-daemon"]
     Daemon --> VOut["ALSA Virtual Out (lkmini-daemon Out)"]
     VOut --> DAW
     DAW --> VIn["ALSA Virtual In (lkmini-daemon Clock/In)"]
@@ -22,14 +22,24 @@ flowchart LR
     Daemon <--> GUI["lkmini-gui (Unix Socket IPC)"]
 ```
 
+### Supported Hardware
+
+| Model | Detection | Controls |
+| --- | --- | --- |
+| **Launchkey Mini MK3** | Port name / Device Inquiry (`0x02`) | 16 RGB pads, 8 pots (`0xBF` modes), 10 control buttons |
+| **Launchkey Mini MK4 (25 / 37)** | Port name / Device Inquiry (`0x41`/`0x42`) | 16 RGB pads, 8 endless encoders (`0xB6` modes), OLED display, MK4 Mini nav/transport buttons |
+| **Launchkey MK4 (25 / 37)** | Port name / Device Inquiry (`0x43`/`0x44`) | 16 RGB pads, 8 endless encoders, OLED display, full MK4 transport & workflow button cluster |
+| **Launchkey MK4 (49 / 61 / 88)** | Port name / Device Inquiry (`0x45`–`0x47`) | Same as MK4 25/37 plus 9 faders (`CC 5..=13`) and 9 RGB fader buttons (`CC 37..=45`) |
+
 ### Features
 
-- **Zero-config first run**: On first start, `lkmini-daemon` automatically creates `~/.config/lkmini-daemon/config.toml` pre-populated with both **REAPER** and **Renoise** profiles.
-- **Interactive GUI & live HUD (`lkmini-gui`)**: Hardware mockup of the Launchkey Mini MK3 with live pad/knob/LED telemetry, click-to-edit assignments, 128-color RGB palette picker with live hardware preview, compact `--hud` mode, and offline editing when the daemon isn't running.
-- **Low-latency, predictable runtime**: Dedicated OS threads + `crossbeam-channel` with no async runtime; exits DAW mode cleanly (`[9F 0C 00]`) on `SIGINT`, `SIGTERM`, and connection drop.
+- **Zero-config first run & auto-detection**: On first start, `lkmini-daemon` automatically creates `~/.config/lkmini-daemon/config.toml` pre-populated with **REAPER** and **Renoise** profiles, and auto-detects MK3 vs. MK4 SKUs via ALSA port names and MIDI Universal Device Inquiry (`F0 7E 7F 06 01 F7`) — overrideable via `midi.device_model`.
+- **Interactive GUI & live HUD (`lkmini-gui`)**: Model-aware hardware mockup (MK3, Mini MK4, MK4 25/37, MK4 49/61/88 with 9-fader mixer strip and live OLED preview), live telemetry, click-to-edit assignments, 128-color RGB palette picker with live hardware preview, compact `--hud` mode, and offline editing.
+- **MK4 OLED & endless encoder feedback**: Pushes active profile/bank/encoder mode to the stationary OLED (`0x20`), parameter names and formatted values to per-control popups (`0x15..=0x1C`, `0x05..=0x0D`), syncs DAW OSC/CC feedback directly back to MK4 endless encoders, and supports MK4 relative `Transport` encoders (`CC 85..=92`).
+- **Low-latency, predictable runtime**: Dedicated OS threads + `crossbeam-channel` with no async runtime; cleanly cancels MK4 OLED targets and exits DAW mode (`[9F 0C 00]`) on `SIGINT`, `SIGTERM`, and connection drop.
 - **Persistent ALSA virtual ports**: Exposes `lkmini-daemon Out` (translated notes, chords, keyswitches, CCs) and `lkmini-daemon Clock/In` (forwards MIDI beat clock `0xF8`/`0xFA`/`0xFB`/`0xFC` to Port 2 for tempo-synced flashing LEDs and accepts optional MIDI LED/CC feedback).
-- **Hotplug recovery**: Automatically detects USB disconnect/reconnect, releases held notes on unplug, re-initializes DAW Session mode, and replays the cached LED state via `LedCache`.
-- **Soft-takeover engine**: Per-pot, per-bank `pickup`, `pass_through`, and `scale` modes that decouple cleanly on bank switches and incoming DAW OSC updates.
+- **Hotplug recovery**: Automatically detects USB disconnect/reconnect, releases held notes on unplug, re-initializes DAW mode, and replays cached LED & OLED state.
+- **Soft-takeover engine**: Per-pot and per-fader `pickup`, `pass_through`, and `scale` modes that decouple cleanly on bank switches and incoming DAW OSC updates.
 
 ## Installation
 
@@ -218,37 +228,48 @@ Each `[[profiles.<name>.banks.pads]]` entry sets `pad = 0..15`, optional `label 
 | `next_bank` / `prev_bank` | `color_idle`, `color_active` | Cycles through pad banks in the current profile. |
 | `profile_select` | `target_profile`, `color_idle`, `color_active` | Switches to another configured profile at runtime. |
 
-### Pot Banks and Soft Takeover
+### Pot / Encoder Banks, Fader Banks, and Soft Takeover
 
-Define pot banks with `[[profiles.<name>.pot_banks]]`, optionally scoped by `pot_mode` (`device`, `volume`, `pan`, `send_a`, `send_b`, `custom`) and/or `pad_bank` (bank name). When both are present, resolution prefers an exact `(pot_mode, pad_bank)` match, then `pot_mode`-only, then `pad_bank`-only, then wildcard.
+Define pot/encoder banks with `[[profiles.<name>.pot_banks]]`, optionally scoped by `pot_mode` (`device`/`plugin`, `volume`/`mixer`, `pan`, `send_a`/`sends`, `send_b`, `transport`, `custom`/`custom_1`, `custom_2`–`custom_4`) and/or `pad_bank` (bank name). Overlapping MK3 and MK4 mode names are aliased automatically so a single profile works on both generations. When both are present, resolution prefers an exact `(pot_mode, pad_bank)` match, then `pot_mode`-only, then `pad_bank`-only, then wildcard.
 
 Each `[[profiles.<name>.pot_banks.pots]]` sets `pot = 0..7`, optional `label = "..."`, and `type`:
 
 - `cc`: `channel` (`1..=16`), `cc` (`0..=127`), optional `min`/`max` (`0..=127`).
 - `osc`: `address`, optional `min`/`max` (`f32`, default `0.0..1.0`), optional `feedback_address`.
 
-Configure soft takeover globally under `[takeover]` or override per pot bank via `takeover = "..."`:
+For Launchkey MK4 49/61/88 models, define fader banks with `[[profiles.<name>.fader_banks]]` (scoped by `fader_mode` = `volume` | `custom_1`..`custom_4` and/or `pad_bank`) containing `[[profiles.<name>.fader_banks.faders]]` entries with `fader = 0..8` (`0..=7` track faders, `8` master fader) and the same `cc`/`osc` fields.
 
-- `pickup` (default): suppresses output until the physical knob reaches or crosses the target value.
+Configure soft takeover globally under `[takeover]` or override per pot/fader bank via `takeover = "..."`:
+
+- `pickup` (default): suppresses output until the physical knob/fader reaches or crosses the target value.
 - `scale`: smoothly interpolates toward the endpoints (`0.0`/`1.0`) without sudden jumps until caught.
 - `pass_through`: emits hardware values immediately.
+
+On MK4, absolute encoder modes (`plugin`, `mixer`, `sends`) automatically accept DAW OSC/CC position feedback (`[0xBF, 21+pot, val]`), while `transport` mode decodes relative offset-binary encoders (`CC 85..=92`) using `midi.relative_step_size` (default `1/64`). Toggle OLED display feedback with `midi.oled_enabled = true|false` and hardware detection with `midi.device_model = "auto" | "mini_mk3" | "mini_mk4" | "mk4_compact" | "mk4_full"`.
 
 ### Control Buttons and Overrides
 
 Bind buttons under `[profiles.<name>.buttons.<button>]` using `type` = `osc`, `cc`, `next_bank`, `prev_bank`, `bank_select`, `next_profile`, `prev_profile`, or `profile_select`.
 
-| Button Name | Default Channel (1-indexed) | Default CC |
-| --- | --- | --- |
-| `play` | `16` | `115` |
-| `record` | `16` | `117` |
-| `capture_midi` | `16` | `116` |
-| `scene_launch` | `1` | `104` |
-| `stop_solo_mute` | `1` | `105` |
-| `track_left` | `16` | `103` |
-| `track_right` | `16` | `102` |
-| `shift_scene_up` | `16` | `104` |
-| `shift_scene_down` | `16` | `105` |
-| `shift` | `16` | `108` |
+| Button Name | MK3 (Ch / CC) | MK4 Mini (Ch / CC) | MK4 25–88 (Ch / CC) |
+| --- | --- | --- | --- |
+| `play` | `16` / `115` | `1` / `115` (mono) | `1` / `115` (mono) |
+| `record` | `16` / `117` | `1` / `117` (mono) | `1` / `117` (mono) |
+| `stop` | — | — | `1` / `116` (mono) |
+| `loop` | — | — | `1` / `118` (mono) |
+| `capture_midi` | `16` / `116` | — | `1` / `74` (mono) |
+| `quantise` | — | — | `1` / `75` (mono) |
+| `metronome` | — | — | `1` / `76` (mono) |
+| `undo` | — | — | `1` / `77` (mono) |
+| `scene_launch` | `1` / `104` (RGB) | `1` / `104` (RGB) | `1` / `104` (RGB) |
+| `stop_solo_mute` | `1` / `105` (RGB) | `1` / `105` (RGB) | `1` / `105` (RGB) |
+| `pad_up` / `pad_down` | — | `1` / `106`, `107` (mono) | `1` / `106`, `107` (mono) |
+| `encoder_up` / `encoder_down` | — | `1` / `51`, `52` (mono) | `1` / `51`, `52` (mono) |
+| `track_left` / `track_right` | `16` / `103`, `102` | `1` / `102`, `103` (mono) | `1` / `103`, `102` (mono) |
+| `shift_scene_up` / `shift_scene_down` | `16` / `104`, `105` | — | — |
+| `fader_button_1`..`fader_button_8` | — | — | `1` / `37..=44` (RGB, 49/61/88) |
+| `fader_button_mode` | — | — | `1` / `45` (RGB, 49/61/88) |
+| `shift` | `16` / `108` | `7` / `63` (or `72`) | `7` / `63` (or `72`) |
 
 To override a button address in `config.toml`:
 

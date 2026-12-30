@@ -1,20 +1,24 @@
 use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, Vec2};
 use lkmini_core::config::{
-    ButtonAction, ButtonEntry, Color, OscArgValue, PadAction, PadEntry, PotAction, PotEntry,
-    TakeoverMode, TriggerMode, VelocityMode,
+    ButtonAction, ButtonEntry, Color, FaderEntry, OscArgValue, PadAction, PadEntry, PotAction,
+    PotEntry, TakeoverMode, TriggerMode, VelocityMode,
 };
+use lkmini_core::device::{DeviceModel, DeviceModelSetting};
 use lkmini_core::palette::palette_rgb;
 use lkmini_core::presets::{presets_for, OscPresetGroup, OscPresetKind};
-use lkmini_core::protocol::{midi_note_name, ControlButton, LedMode, LedTarget, MAX_CHORD_NOTES};
+use lkmini_core::protocol::{
+    midi_note_name, ButtonLedKind, ControlButton, LedMode, LedTarget, MAX_CHORD_NOTES,
+};
 
 use crate::client::IpcClient;
 use crate::state::{GuiState, PalettePickerSlot, SelectedControl};
 
-/// Render the right-hand Control Inspector panel for the currently selected Pad, Pot, or Button.
+/// Render the right-hand Control Inspector panel for the currently selected Pad, Pot, Fader, or Button.
 pub fn show_inspector(ui: &mut egui::Ui, state: &mut GuiState, client: &IpcClient) {
     egui::ScrollArea::vertical().show(ui, |ui| match state.selected {
         SelectedControl::Pad(pad) => show_pad_inspector(ui, pad, state, client),
         SelectedControl::Pot(pot) => show_pot_inspector(ui, pot, state),
+        SelectedControl::Fader(fader) => show_fader_inspector(ui, fader, state),
         SelectedControl::Button(btn) => show_button_inspector(ui, btn, state, client),
     });
 }
@@ -463,12 +467,23 @@ enum PotTargetKind {
 }
 
 fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
+    let model = state.effective_device_model();
+    let noun = if model.is_mk4() { "Encoder" } else { "Pot" };
     ui.heading(format!(
-        "Pot {} ({} / {})",
+        "{noun} {} ({} / {})",
         pot + 1,
-        state.active_pot_mode.display_label(),
+        state.active_pot_mode.display_label_for(model),
         state.active_bank
     ));
+    if model.is_mk4() && state.active_pot_mode.is_mk4_relative() {
+        ui.label(
+            egui::RichText::new(
+                "MK4 Transport mode uses relative offset-binary encoders (CC 85..=92).",
+            )
+            .small()
+            .weak(),
+        );
+    }
     ui.separator();
 
     let resolved_idx = state
@@ -605,13 +620,199 @@ fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
         return;
     };
 
+    let changed = edit_continuous_entry(ui, &mut entry.label, &mut entry.action);
+
+    if changed {
+        set_pot_entry(state, pb_idx, pot, Some(entry));
+    }
+}
+
+fn show_fader_inspector(ui: &mut egui::Ui, fader: u8, state: &mut GuiState) {
+    let title = if fader == 8 {
+        "Master Fader (9)".to_string()
+    } else {
+        format!("Fader {}", fader + 1)
+    };
+    ui.heading(format!(
+        "{title} ({} / {})",
+        state.active_fader_mode.display_label(),
+        state.active_bank
+    ));
+    ui.separator();
+
+    let resolved_idx = state
+        .active_profile_ref()
+        .and_then(|p| p.resolve_fader_bank(state.active_fader_mode, &state.active_bank));
+
+    let (mut scope, mut takeover_override) = if let Some(idx) = resolved_idx {
+        let fb = &state.active_profile_ref().unwrap().fader_banks[idx];
+        let sc = match (fb.fader_mode, &fb.pad_bank) {
+            (Some(_), Some(_)) => PotScope::PotModeAndBank,
+            (Some(_), None) => PotScope::PotModeOnly,
+            (None, Some(_)) => PotScope::BankOnly,
+            (None, None) => PotScope::Global,
+        };
+        (sc, fb.takeover)
+    } else {
+        (PotScope::PotModeOnly, None)
+    };
+
+    let prev_scope = scope;
+    egui::ComboBox::from_label("Bank Scope")
+        .selected_text(match scope {
+            PotScope::PotModeOnly => "Active Fader Mode (all banks)",
+            PotScope::PotModeAndBank => "Active Fader Mode + Active Bank",
+            PotScope::BankOnly => "Active Bank (all fader modes)",
+            PotScope::Global => "Global Fallback",
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(
+                &mut scope,
+                PotScope::PotModeOnly,
+                "Active Fader Mode (all banks)",
+            );
+            ui.selectable_value(
+                &mut scope,
+                PotScope::PotModeAndBank,
+                "Active Fader Mode + Active Bank",
+            );
+            ui.selectable_value(
+                &mut scope,
+                PotScope::BankOnly,
+                "Active Bank (all fader modes)",
+            );
+            ui.selectable_value(&mut scope, PotScope::Global, "Global Fallback");
+        });
+    if scope != prev_scope {
+        let fm = match scope {
+            PotScope::PotModeOnly | PotScope::PotModeAndBank => Some(state.active_fader_mode),
+            PotScope::BankOnly | PotScope::Global => None,
+        };
+        let pb_name = match scope {
+            PotScope::PotModeAndBank | PotScope::BankOnly => Some(state.active_bank.clone()),
+            PotScope::PotModeOnly | PotScope::Global => None,
+        };
+        let _ = state.ensure_fader_bank_exact(fm, pb_name, resolved_idx);
+        return;
+    }
+
+    let prev_to = takeover_override;
+    egui::ComboBox::from_label("Soft Takeover")
+        .selected_text(match takeover_override {
+            None => format!(
+                "Global ({})",
+                state.draft_config.takeover.mode.display_label()
+            ),
+            Some(m) => m.display_label().to_string(),
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(
+                &mut takeover_override,
+                None,
+                format!(
+                    "Global ({})",
+                    state.draft_config.takeover.mode.display_label()
+                ),
+            );
+            for m in TakeoverMode::ALL {
+                ui.selectable_value(&mut takeover_override, Some(m), m.display_label());
+            }
+        });
+    if takeover_override != prev_to {
+        let idx = ensure_fader_bank(state, scope);
+        if let Some(profile) = state.active_profile_mut() {
+            profile.fader_banks[idx].takeover = takeover_override;
+        }
+    }
+
+    ui.separator();
+
+    let current_entry = resolved_idx.and_then(|idx| {
+        state
+            .active_profile_ref()
+            .and_then(|p| p.fader_banks.get(idx))
+            .and_then(|fb| fb.faders.iter().find(|e| e.fader == fader))
+            .cloned()
+    });
+
+    let current_kind = match current_entry.as_ref().map(|e| &e.action) {
+        None => PotTargetKind::Unassigned,
+        Some(PotAction::Cc { .. }) => PotTargetKind::MidiCc,
+        Some(PotAction::Osc { .. }) => PotTargetKind::Osc,
+    };
+    let mut selected_kind = current_kind;
+
+    egui::ComboBox::from_label("Target Type")
+        .selected_text(match selected_kind {
+            PotTargetKind::Unassigned => "Unassigned",
+            PotTargetKind::MidiCc => "MIDI CC",
+            PotTargetKind::Osc => "OSC Parameter",
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut selected_kind, PotTargetKind::Unassigned, "Unassigned");
+            ui.selectable_value(&mut selected_kind, PotTargetKind::MidiCc, "MIDI CC");
+            ui.selectable_value(&mut selected_kind, PotTargetKind::Osc, "OSC Parameter");
+        });
+
+    if selected_kind != current_kind {
+        let prev_label = current_entry.as_ref().and_then(|e| e.label.clone());
+        let idx = ensure_fader_bank(state, scope);
+        let new_entry = match selected_kind {
+            PotTargetKind::Unassigned => None,
+            PotTargetKind::MidiCc => Some(FaderEntry {
+                fader,
+                label: prev_label,
+                action: PotAction::Cc {
+                    channel: 1,
+                    cc: 5 + fader,
+                    min: 0,
+                    max: 127,
+                },
+            }),
+            PotTargetKind::Osc => {
+                let addr = if fader == 8 {
+                    "/master/volume".to_string()
+                } else {
+                    format!("/track/{}/volume", fader + 1)
+                };
+                Some(FaderEntry {
+                    fader,
+                    label: prev_label,
+                    action: PotAction::Osc {
+                        address: addr.clone(),
+                        min: 0.0,
+                        max: 1.0,
+                        feedback_address: Some(addr),
+                    },
+                })
+            }
+        };
+        set_fader_entry(state, idx, fader, new_entry);
+        return;
+    }
+
+    let (Some(fb_idx), Some(mut entry)) = (resolved_idx, current_entry) else {
+        ui.label("Select MIDI CC or OSC Parameter to assign this fader.");
+        return;
+    };
+
+    if edit_continuous_entry(ui, &mut entry.label, &mut entry.action) {
+        set_fader_entry(state, fb_idx, fader, Some(entry));
+    }
+}
+
+fn edit_continuous_entry(
+    ui: &mut egui::Ui,
+    label: &mut Option<String>,
+    action: &mut PotAction,
+) -> bool {
     let mut changed = false;
 
     ui.horizontal(|ui| {
         ui.label("Label:");
-        let mut lbl = entry.label.clone().unwrap_or_default();
+        let mut lbl = label.clone().unwrap_or_default();
         if ui.text_edit_singleline(&mut lbl).changed() {
-            entry.label = if lbl.trim().is_empty() {
+            *label = if lbl.trim().is_empty() {
                 None
             } else {
                 Some(lbl)
@@ -620,7 +821,7 @@ fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
         }
     });
 
-    match &mut entry.action {
+    match action {
         PotAction::Cc {
             channel,
             cc,
@@ -678,8 +879,32 @@ fn show_pot_inspector(ui: &mut egui::Ui, pot: u8, state: &mut GuiState) {
         }
     }
 
-    if changed {
-        set_pot_entry(state, pb_idx, pot, Some(entry));
+    changed
+}
+
+fn ensure_fader_bank(state: &mut GuiState, scope: PotScope) -> usize {
+    let fader_mode = match scope {
+        PotScope::PotModeOnly | PotScope::PotModeAndBank => Some(state.active_fader_mode),
+        PotScope::BankOnly | PotScope::Global => None,
+    };
+    let pad_bank = match scope {
+        PotScope::PotModeAndBank | PotScope::BankOnly => Some(state.active_bank.clone()),
+        PotScope::PotModeOnly | PotScope::Global => None,
+    };
+    state
+        .ensure_fader_bank_exact(fader_mode, pad_bank, None)
+        .expect("active profile exists")
+}
+
+fn set_fader_entry(state: &mut GuiState, fb_idx: usize, fader: u8, new_entry: Option<FaderEntry>) {
+    if let Some(profile) = state.active_profile_mut() {
+        if let Some(fb) = profile.fader_banks.get_mut(fb_idx) {
+            fb.faders.retain(|e| e.fader != fader);
+            if let Some(entry) = new_entry {
+                fb.faders.push(entry);
+                fb.faders.sort_by_key(|e| e.fader);
+            }
+        }
     }
 }
 
@@ -764,18 +989,33 @@ impl ButtonActionKind {
     }
 }
 
-fn button_layer_pair(btn: ControlButton) -> Option<(ControlButton, ControlButton)> {
-    match btn {
-        ControlButton::SceneLaunch | ControlButton::ShiftSceneUp => {
-            Some((ControlButton::SceneLaunch, ControlButton::ShiftSceneUp))
-        }
-        ControlButton::StopSoloMute | ControlButton::ShiftSceneDown => {
-            Some((ControlButton::StopSoloMute, ControlButton::ShiftSceneDown))
-        }
-        ControlButton::Record | ControlButton::CaptureMidi => {
-            Some((ControlButton::Record, ControlButton::CaptureMidi))
-        }
-        _ => None,
+fn button_layer_pair(
+    btn: ControlButton,
+    model: DeviceModel,
+) -> Option<(ControlButton, ControlButton)> {
+    match model {
+        DeviceModel::MiniMk3 => match btn {
+            ControlButton::SceneLaunch | ControlButton::ShiftSceneUp => {
+                Some((ControlButton::SceneLaunch, ControlButton::ShiftSceneUp))
+            }
+            ControlButton::StopSoloMute | ControlButton::ShiftSceneDown => {
+                Some((ControlButton::StopSoloMute, ControlButton::ShiftSceneDown))
+            }
+            ControlButton::Record | ControlButton::CaptureMidi => {
+                Some((ControlButton::Record, ControlButton::CaptureMidi))
+            }
+            _ => None,
+        },
+        DeviceModel::MiniMk4 => match btn {
+            ControlButton::PadUp | ControlButton::TrackLeft => {
+                Some((ControlButton::PadUp, ControlButton::TrackLeft))
+            }
+            ControlButton::PadDown | ControlButton::TrackRight => {
+                Some((ControlButton::PadDown, ControlButton::TrackRight))
+            }
+            _ => None,
+        },
+        DeviceModel::Mk4Compact | DeviceModel::Mk4Full => None,
     }
 }
 
@@ -785,10 +1025,11 @@ fn show_button_inspector(
     state: &mut GuiState,
     client: &IpcClient,
 ) {
+    let model = state.effective_device_model();
     ui.heading(format!("Button: {button}"));
 
     // Primary vs Shift layer tabs for dual-layer buttons
-    if let Some((primary, shift)) = button_layer_pair(button) {
+    if let Some((primary, shift)) = button_layer_pair(button, model) {
         ui.horizontal(|ui| {
             if ui
                 .selectable_label(button == primary, format!("Primary ({primary})"))
@@ -929,7 +1170,19 @@ fn show_button_inspector(
         }
     });
 
-    let btn_addr = state.draft_config.build_button_map().address(button);
+    let button_map = state.draft_config.build_button_map_for_model(model);
+    let btn_addr = button_map.address(button);
+    let led_kind = button_map.led_kind(button);
+
+    if led_kind == ButtonLedKind::Monochrome {
+        ui.label(
+            egui::RichText::new(
+                "MK4 Monochrome LED: colors map by luminance to Off / Dim / Bright (Ch 4).",
+            )
+            .small()
+            .weak(),
+        );
+    }
 
     match &mut entry.action {
         ButtonAction::Osc {
@@ -960,35 +1213,37 @@ fn show_button_inspector(
             changed |= edit_optional_osc_off_args(ui, "btn_off_args", off_args);
             changed |= edit_optional_osc_feedback(ui, feedback_address);
             changed |= edit_led_mode(ui, "Active LED Mode", led_mode_active);
-            if let Some(addr) = btn_addr {
-                let target = LedTarget::Button(addr);
-                let mut iv = color_idle.index();
-                let mut av = color_active.index();
-                if edit_palette_color_row(
-                    ui,
-                    "Idle Color",
-                    &mut iv,
-                    PalettePickerSlot::ButtonIdle,
-                    target,
-                    LedMode::Solid,
-                    state,
-                    client,
-                ) {
-                    *color_idle = Color(iv);
-                    changed = true;
-                }
-                if edit_palette_color_row(
-                    ui,
-                    "Active Color",
-                    &mut av,
-                    PalettePickerSlot::ButtonActive,
-                    target,
-                    *led_mode_active,
-                    state,
-                    client,
-                ) {
-                    *color_active = Color(av);
-                    changed = true;
+            if led_kind != ButtonLedKind::None {
+                if let Some(addr) = btn_addr {
+                    let target = LedTarget::Button(addr);
+                    let mut iv = color_idle.index();
+                    let mut av = color_active.index();
+                    if edit_palette_color_row(
+                        ui,
+                        "Idle Color",
+                        &mut iv,
+                        PalettePickerSlot::ButtonIdle,
+                        target,
+                        LedMode::Solid,
+                        state,
+                        client,
+                    ) {
+                        *color_idle = Color(iv);
+                        changed = true;
+                    }
+                    if edit_palette_color_row(
+                        ui,
+                        "Active Color",
+                        &mut av,
+                        PalettePickerSlot::ButtonActive,
+                        target,
+                        *led_mode_active,
+                        state,
+                        client,
+                    ) {
+                        *color_active = Color(av);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1019,35 +1274,37 @@ fn show_button_inspector(
                     .changed();
             });
             changed |= edit_led_mode(ui, "Active LED Mode", led_mode_active);
-            if let Some(addr) = btn_addr {
-                let target = LedTarget::Button(addr);
-                let mut iv = color_idle.index();
-                let mut av = color_active.index();
-                if edit_palette_color_row(
-                    ui,
-                    "Idle Color",
-                    &mut iv,
-                    PalettePickerSlot::ButtonIdle,
-                    target,
-                    LedMode::Solid,
-                    state,
-                    client,
-                ) {
-                    *color_idle = Color(iv);
-                    changed = true;
-                }
-                if edit_palette_color_row(
-                    ui,
-                    "Active Color",
-                    &mut av,
-                    PalettePickerSlot::ButtonActive,
-                    target,
-                    *led_mode_active,
-                    state,
-                    client,
-                ) {
-                    *color_active = Color(av);
-                    changed = true;
+            if led_kind != ButtonLedKind::None {
+                if let Some(addr) = btn_addr {
+                    let target = LedTarget::Button(addr);
+                    let mut iv = color_idle.index();
+                    let mut av = color_active.index();
+                    if edit_palette_color_row(
+                        ui,
+                        "Idle Color",
+                        &mut iv,
+                        PalettePickerSlot::ButtonIdle,
+                        target,
+                        LedMode::Solid,
+                        state,
+                        client,
+                    ) {
+                        *color_idle = Color(iv);
+                        changed = true;
+                    }
+                    if edit_palette_color_row(
+                        ui,
+                        "Active Color",
+                        &mut av,
+                        PalettePickerSlot::ButtonActive,
+                        target,
+                        *led_mode_active,
+                        state,
+                        client,
+                    ) {
+                        *color_active = Color(av);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1110,7 +1367,38 @@ pub fn show_settings_dialog(ctx: &egui::Context, state: &mut GuiState) {
             });
 
             ui.separator();
-            ui.heading("Hardware MIDI Port 2");
+            ui.heading("Hardware MIDI & MK4 Options");
+            let prev_model_setting = state.draft_config.midi.device_model;
+            egui::ComboBox::from_label("Device Model")
+                .selected_text(state.draft_config.midi.device_model.display_label())
+                .show_ui(ui, |ui| {
+                    for setting in DeviceModelSetting::ALL {
+                        ui.selectable_value(
+                            &mut state.draft_config.midi.device_model,
+                            setting,
+                            setting.display_label(),
+                        );
+                    }
+                });
+            if state.draft_config.midi.device_model != prev_model_setting {
+                state.ensure_valid_selection();
+                if !state.daemon_connected {
+                    state.refresh_offline_oled();
+                }
+            }
+            ui.checkbox(
+                &mut state.draft_config.midi.oled_enabled,
+                "Enable MK4 OLED display feedback",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Relative Encoder Step (Transport):");
+                ui.add(
+                    egui::DragValue::new(&mut state.draft_config.midi.relative_step_size)
+                        .range(0.001..=0.5)
+                        .speed(0.002)
+                        .fixed_decimals(4),
+                );
+            });
             let match_buf = state
                 .port_match_buf
                 .get_or_insert_with(|| state.draft_config.midi.hardware_port_match.join(", "));

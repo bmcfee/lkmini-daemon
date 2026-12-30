@@ -11,20 +11,21 @@
 #
 # MIDI routing in REAPER (7.x):
 #   Options -> Preferences -> Audio -> MIDI Inputs:
-#   - Enable "Launchkey Mini MK3 MIDI" (Port 1) for keyboard/pitch/mod/arp and Custom-mode pots.
+#   - Enable "Launchkey ... MIDI" (Port 1) for keyboard/pitch/mod/arp and Custom-mode controls.
 #   - Enable "lkmini-daemon Out" for pad drums, chords, keyswitches, and MIDI CCs.
-#   - Leave "Launchkey Mini MK3 DAW" (Port 2) disabled.
+#   - Leave "Launchkey ... DAW" (Port 2) disabled.
 #   Options -> Preferences -> Audio -> MIDI Outputs:
 #   - Optional: Enable "lkmini-daemon Clock/In" + "Send clock to this device" for flashing LEDs.
 #
 # Tip for plugin MIDI Learn (e.g. Vital):
-#   Hold Shift + press the Custom pot pad on the Launchkey to send standard MIDI CCs on Port 1
-#   directly to plugin MIDI Learn, or set `default_pot_mode = "custom"` below.
+#   Switch pots/encoders to Custom mode (Shift + Custom on MK3, or Custom 1..4 on MK4, or in
+#   lkmini-gui) to send standard MIDI CCs on Port 1 directly to plugin MIDI Learn, or set
+#   `default_pot_mode = "custom"` below.
 
 default_profile = "reaper"
 
 [midi]
-hardware_port_match = ["Launchkey Mini MK3", "DAW"]
+hardware_port_match = ["Launchkey", "DAW"]
 virtual_out_name = "lkmini-daemon Out"
 virtual_in_name = "lkmini-daemon Clock/In"
 poll_interval_ms = 1000
@@ -99,6 +100,56 @@ label = "Prev Bank"
 type = "prev_bank"
 
 [profiles.reaper.buttons.shift_scene_down]
+label = "Next Bank"
+type = "next_bank"
+
+# Additional Launchkey MK4 transport/workflow/navigation buttons (ignored on MK3)
+[profiles.reaper.buttons.stop]
+label = "Stop"
+type = "osc"
+address = "/stop"
+args = [1.0]
+mode = "momentary"
+feedback_address = "/stop"
+color_idle = "dim_white"
+color_active = "amber"
+
+[profiles.reaper.buttons.loop]
+label = "Loop"
+type = "osc"
+address = "/repeat"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/repeat"
+color_idle = "dim_white"
+color_active = "purple"
+
+[profiles.reaper.buttons.metronome]
+label = "Click"
+type = "osc"
+address = "/click"
+args = [1.0]
+off_args = [1.0]
+mode = "toggle"
+feedback_address = "/click"
+color_idle = "dim_white"
+color_active = "green"
+
+[profiles.reaper.buttons.undo]
+label = "Undo"
+type = "osc"
+address = "/action/40029"
+args = [1.0]
+mode = "momentary"
+color_idle = "dim_white"
+color_active = "white"
+
+[profiles.reaper.buttons.pad_up]
+label = "Prev Bank"
+type = "prev_bank"
+
+[profiles.reaper.buttons.pad_down]
 label = "Next Bank"
 type = "next_bank"
 
@@ -866,3 +917,71 @@ label = "SendB 4"
 type = "osc"
 address = "/track/4/send/2/volume"
 feedback_address = "/track/4/send/2/volume"
+
+# --- Fader Bank (Launchkey MK4 49/61/88 Volume mode) --------------------------
+
+[[profiles.reaper.fader_banks]]
+fader_mode = "volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 0
+label = "Vol 1"
+type = "osc"
+address = "/track/1/volume"
+feedback_address = "/track/1/volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 1
+label = "Vol 2"
+type = "osc"
+address = "/track/2/volume"
+feedback_address = "/track/2/volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 2
+label = "Vol 3"
+type = "osc"
+address = "/track/3/volume"
+feedback_address = "/track/3/volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 3
+label = "Vol 4"
+type = "osc"
+address = "/track/4/volume"
+feedback_address = "/track/4/volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 4
+label = "Vol 5"
+type = "osc"
+address = "/track/5/volume"
+feedback_address = "/track/5/volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 5
+label = "Vol 6"
+type = "osc"
+address = "/track/6/volume"
+feedback_address = "/track/6/volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 6
+label = "Vol 7"
+type = "osc"
+address = "/track/7/volume"
+feedback_address = "/track/7/volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 7
+label = "Vol 8"
+type = "osc"
+address = "/track/8/volume"
+feedback_address = "/track/8/volume"
+
+[[profiles.reaper.fader_banks.faders]]
+fader = 8
+label = "Master"
+type = "osc"
+address = "/master/volume"
+feedback_address = "/master/volume"

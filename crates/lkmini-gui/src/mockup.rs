@@ -1,21 +1,30 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use lkmini_core::config::ButtonAction;
+use lkmini_core::device::DeviceModel;
 use lkmini_core::ipc::GuiToDaemon;
 use lkmini_core::palette::{contrasting_text_rgb, palette_rgb};
-use lkmini_core::protocol::{ControlButton, LedMode};
+use lkmini_core::protocol::{ButtonLedKind, ControlButton, LedMode};
 use std::f32::consts::PI;
 use std::time::Duration;
 
 use crate::client::IpcClient;
 use crate::state::{GuiState, SelectedControl};
 
-/// Draw the interactive Novation Launchkey Mini MK3 hardware top-panel mockup.
+/// Draw the interactive Novation Launchkey hardware top-panel mockup for the active model.
 pub fn show_hardware_mockup(ui: &mut egui::Ui, state: &mut GuiState, client: &IpcClient) {
+    let model = state.effective_device_model();
     let chassis_fill = Color32::from_rgb(24, 26, 31);
     let chassis_stroke = Stroke::new(1.5_f32, Color32::from_rgb(56, 60, 70));
 
     let avail = ui.available_size();
     let width = avail.x.max(660.0);
-    let height = if state.hud_mode {
+    let height = if model.has_faders() {
+        if state.hud_mode {
+            avail.y.clamp(370.0, 470.0)
+        } else {
+            avail.y.clamp(400.0, 520.0)
+        }
+    } else if state.hud_mode {
         avail.y.clamp(250.0, 340.0)
     } else {
         avail.y.clamp(280.0, 370.0)
@@ -34,6 +43,22 @@ pub fn show_hardware_mockup(ui: &mut egui::Ui, state: &mut GuiState, client: &Ip
     );
 
     let inner = outer_rect.shrink2(Vec2::new(14.0, 12.0));
+
+    match model {
+        DeviceModel::MiniMk3 => draw_mk3_chassis(ui, &painter, inner, state, client),
+        DeviceModel::MiniMk4 => draw_mini_mk4_chassis(ui, &painter, inner, state, client),
+        DeviceModel::Mk4Compact => draw_mk4_compact_chassis(ui, &painter, inner, state, client),
+        DeviceModel::Mk4Full => draw_mk4_full_chassis(ui, &painter, inner, state, client),
+    }
+}
+
+fn draw_mk3_chassis(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    inner: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
     let left_w = (inner.width() * 0.13).clamp(84.0, 118.0);
     let right_w = (inner.width() * 0.15).clamp(98.0, 134.0);
     let gap = 12.0;
@@ -51,16 +76,508 @@ pub fn show_hardware_mockup(ui: &mut egui::Ui, state: &mut GuiState, client: &Ip
         Vec2::new(right_w, inner.height()),
     );
 
-    draw_left_strip(ui, &painter, left_rect, state);
-    draw_center_pots_and_pads(ui, &painter, center_rect, state, client);
-    draw_right_cluster(ui, &painter, right_rect, state, client);
+    draw_left_strip_mk3(ui, painter, left_rect, state);
+    draw_center_pots_and_pads(ui, painter, center_rect, state, client, false);
+    draw_right_cluster_mk3(ui, painter, right_rect, state, client);
 }
 
-fn draw_left_strip(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, state: &mut GuiState) {
-    // Shift button at top of left strip (clickable to inspect Shift layer)
-    let shift_h = 30.0;
-    let shift_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), shift_h));
-    let shift_resp = ui.interact(shift_rect, ui.id().with("hw_shift"), Sense::click());
+fn draw_mini_mk4_chassis(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    inner: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    let left_w = (inner.width() * 0.18).clamp(116.0, 152.0);
+    let right_w = (inner.width() * 0.14).clamp(92.0, 128.0);
+    let gap = 10.0;
+
+    let left_rect = Rect::from_min_size(inner.min, Vec2::new(left_w, inner.height()));
+    let center_rect = Rect::from_min_size(
+        Pos2::new(left_rect.max.x + gap, inner.min.y),
+        Vec2::new(
+            (inner.width() - left_w - right_w - 2.0 * gap).max(340.0),
+            inner.height(),
+        ),
+    );
+    let right_rect = Rect::from_min_size(
+        Pos2::new(center_rect.max.x + gap, inner.min.y),
+        Vec2::new(right_w, inner.height()),
+    );
+
+    // Left: OLED + Shift + Play/Rec + Oct + Pitch/Mod strips
+    let oled_h = 56.0;
+    let oled_rect = Rect::from_min_size(left_rect.min, Vec2::new(left_w, oled_h));
+    draw_oled_widget(painter, oled_rect, state);
+
+    let shift_y = oled_rect.max.y + 7.0;
+    let half_w = (left_w - 6.0) * 0.5;
+    let btn_h = 24.0;
+    draw_shift_button(
+        ui,
+        painter,
+        Rect::from_min_size(
+            Pos2::new(left_rect.min.x, shift_y),
+            Vec2::new(half_w, btn_h),
+        ),
+        state,
+    );
+    // Settings / Oct badge placeholder
+    let oct_rect = Rect::from_min_size(
+        Pos2::new(left_rect.min.x + half_w + 6.0, shift_y),
+        Vec2::new(half_w, btn_h),
+    );
+    draw_static_badge(painter, oct_rect, "Oct -/+");
+
+    let trans_y = shift_y + btn_h + 6.0;
+    draw_control_button(
+        ui,
+        painter,
+        Rect::from_min_size(
+            Pos2::new(left_rect.min.x, trans_y),
+            Vec2::new(half_w, btn_h),
+        ),
+        ControlButton::Play,
+        "Play",
+        state,
+        client,
+    );
+    draw_control_button(
+        ui,
+        painter,
+        Rect::from_min_size(
+            Pos2::new(left_rect.min.x + half_w + 6.0, trans_y),
+            Vec2::new(half_w, btn_h),
+        ),
+        ControlButton::Record,
+        "Rec",
+        state,
+        client,
+    );
+
+    let strip_top = trans_y + btn_h + 10.0;
+    let strip_h = (left_rect.max.y - strip_top - 14.0).max(50.0);
+    draw_touch_strips(painter, left_rect.min.x, strip_top, left_w, strip_h, true);
+
+    // Center: 8 Encoders + Pad Up/Down beside 2x8 Pads
+    draw_center_pots_and_pads(ui, painter, center_rect, state, client, true);
+
+    // Right: Enc Up/Down + Scene Launch + Func (Stop/Solo/Mute)
+    let row_gap = 8.0;
+    let r_btn_h = (right_rect.height() - row_gap * 2.0) / 3.0;
+    let enc_row = Rect::from_min_size(right_rect.min, Vec2::new(right_w, r_btn_h));
+    let rw_half = (right_w - 6.0) * 0.5;
+    draw_control_button(
+        ui,
+        painter,
+        Rect::from_min_size(enc_row.min, Vec2::new(rw_half, r_btn_h)),
+        ControlButton::EncoderUp,
+        "Enc ^",
+        state,
+        client,
+    );
+    draw_control_button(
+        ui,
+        painter,
+        Rect::from_min_size(
+            Pos2::new(enc_row.min.x + rw_half + 6.0, enc_row.min.y),
+            Vec2::new(rw_half, r_btn_h),
+        ),
+        ControlButton::EncoderDown,
+        "Enc v",
+        state,
+        client,
+    );
+
+    let scene_rect = Rect::from_min_size(
+        Pos2::new(right_rect.min.x, enc_row.max.y + row_gap),
+        Vec2::new(right_w, r_btn_h),
+    );
+    draw_control_button(
+        ui,
+        painter,
+        scene_rect,
+        ControlButton::SceneLaunch,
+        "Scene >",
+        state,
+        client,
+    );
+
+    let func_rect = Rect::from_min_size(
+        Pos2::new(right_rect.min.x, scene_rect.max.y + row_gap),
+        Vec2::new(right_w, r_btn_h),
+    );
+    draw_control_button(
+        ui,
+        painter,
+        func_rect,
+        ControlButton::StopSoloMute,
+        "Func",
+        state,
+        client,
+    );
+}
+
+fn draw_mk4_compact_chassis(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    inner: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    draw_mk4_upper_section(ui, painter, inner, state, client);
+}
+
+fn draw_mk4_full_chassis(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    inner: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    let split_gap = 12.0;
+    let upper_h = (inner.height() * 0.56).clamp(195.0, 270.0);
+    let upper_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), upper_h));
+    let lower_rect = Rect::from_min_size(
+        Pos2::new(inner.min.x, upper_rect.max.y + split_gap),
+        Vec2::new(
+            inner.width(),
+            (inner.max.y - (upper_rect.max.y + split_gap)).max(115.0),
+        ),
+    );
+
+    draw_mk4_upper_section(ui, painter, upper_rect, state, client);
+    draw_fader_mixer_strip(ui, painter, lower_rect, state, client);
+}
+
+fn draw_mk4_upper_section(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    let left_w = (rect.width() * 0.16).clamp(112.0, 146.0);
+    let right_w = (rect.width() * 0.18).clamp(124.0, 162.0);
+    let gap = 10.0;
+
+    let left_rect = Rect::from_min_size(rect.min, Vec2::new(left_w, rect.height()));
+    let center_rect = Rect::from_min_size(
+        Pos2::new(left_rect.max.x + gap, rect.min.y),
+        Vec2::new(
+            (rect.width() - left_w - right_w - 2.0 * gap).max(320.0),
+            rect.height(),
+        ),
+    );
+    let right_rect = Rect::from_min_size(
+        Pos2::new(center_rect.max.x + gap, rect.min.y),
+        Vec2::new(right_w, rect.height()),
+    );
+
+    // Left: OLED + Shift + Track </> + Pitch/Mod wheels
+    let oled_h = 54.0;
+    let oled_rect = Rect::from_min_size(left_rect.min, Vec2::new(left_w, oled_h));
+    draw_oled_widget(painter, oled_rect, state);
+
+    let shift_y = oled_rect.max.y + 6.0;
+    let half_w = (left_w - 6.0) * 0.5;
+    let btn_h = 24.0;
+    draw_shift_button(
+        ui,
+        painter,
+        Rect::from_min_size(
+            Pos2::new(left_rect.min.x, shift_y),
+            Vec2::new(half_w, btn_h),
+        ),
+        state,
+    );
+    draw_static_badge(
+        painter,
+        Rect::from_min_size(
+            Pos2::new(left_rect.min.x + half_w + 6.0, shift_y),
+            Vec2::new(half_w, btn_h),
+        ),
+        "Settings",
+    );
+
+    let trk_y = shift_y + btn_h + 6.0;
+    draw_control_button(
+        ui,
+        painter,
+        Rect::from_min_size(Pos2::new(left_rect.min.x, trk_y), Vec2::new(half_w, btn_h)),
+        ControlButton::TrackLeft,
+        "Track <",
+        state,
+        client,
+    );
+    draw_control_button(
+        ui,
+        painter,
+        Rect::from_min_size(
+            Pos2::new(left_rect.min.x + half_w + 6.0, trk_y),
+            Vec2::new(half_w, btn_h),
+        ),
+        ControlButton::TrackRight,
+        "Track >",
+        state,
+        client,
+    );
+
+    let wheel_top = trk_y + btn_h + 8.0;
+    let wheel_h = (left_rect.max.y - wheel_top - 12.0).max(40.0);
+    draw_touch_strips(painter, left_rect.min.x, wheel_top, left_w, wheel_h, false);
+
+    // Center: 8 Encoders + Pad ^/v on left of 2x8 Pads
+    draw_center_pots_and_pads(ui, painter, center_rect, state, client, true);
+
+    // Right: Enc ^/v + Scene/Func + 2x2 Workflow + 2x2 Transport
+    let rw_half = (right_w - 6.0) * 0.5;
+    let six_rows: [(ControlButton, &str, ControlButton, &str); 6] = [
+        (
+            ControlButton::EncoderUp,
+            "Enc ^",
+            ControlButton::EncoderDown,
+            "Enc v",
+        ),
+        (
+            ControlButton::SceneLaunch,
+            "Scene >",
+            ControlButton::StopSoloMute,
+            "Func",
+        ),
+        (
+            ControlButton::CaptureMidi,
+            "Capture",
+            ControlButton::Undo,
+            "Undo",
+        ),
+        (
+            ControlButton::Quantise,
+            "Quant",
+            ControlButton::Metronome,
+            "Metro",
+        ),
+        (ControlButton::Stop, "Stop", ControlButton::Loop, "Loop"),
+        (ControlButton::Play, "Play", ControlButton::Record, "Rec"),
+    ];
+    let r_gap = 5.0;
+    let r_h = (right_rect.height() - r_gap * 5.0) / 6.0;
+    for (idx, (b_l, l_lbl, b_r, r_lbl)) in six_rows.iter().enumerate() {
+        let y = right_rect.min.y + (idx as f32) * (r_h + r_gap);
+        draw_control_button(
+            ui,
+            painter,
+            Rect::from_min_size(Pos2::new(right_rect.min.x, y), Vec2::new(rw_half, r_h)),
+            *b_l,
+            l_lbl,
+            state,
+            client,
+        );
+        draw_control_button(
+            ui,
+            painter,
+            Rect::from_min_size(
+                Pos2::new(right_rect.min.x + rw_half + 6.0, y),
+                Vec2::new(rw_half, r_h),
+            ),
+            *b_r,
+            r_lbl,
+            state,
+            client,
+        );
+    }
+}
+
+fn draw_fader_mixer_strip(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    // Subtle recessed mixer tray
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        Color32::from_rgb(19, 21, 26),
+        Stroke::new(1.0_f32, Color32::from_rgb(46, 50, 60)),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(Vec2::new(10.0, 8.0));
+    let master_gap = 12.0;
+    let col_gap = 8.0;
+    let col_w = (inner.width() - col_gap * 7.0 - master_gap) / 9.0;
+    let btn_h = 24.0;
+    let fader_h = (inner.height() - btn_h - 6.0).max(60.0);
+
+    for i in 0..9u8 {
+        let extra = if i == 8 { master_gap - col_gap } else { 0.0 };
+        let x = inner.min.x + f32::from(i) * (col_w + col_gap) + extra;
+        let fader_rect = Rect::from_min_size(Pos2::new(x, inner.min.y), Vec2::new(col_w, fader_h));
+        draw_single_fader(ui, painter, fader_rect, i, state, client);
+
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(x, fader_rect.max.y + 6.0),
+            Vec2::new(col_w, btn_h),
+        );
+        let (btn, default_cap) = if i < 8 {
+            (
+                ControlButton::FADER_BUTTONS[usize::from(i)],
+                format!("Arm {}", i + 1),
+            )
+        } else {
+            (ControlButton::FaderButtonMode, "Arm/Sel".to_string())
+        };
+        draw_control_button(ui, painter, btn_rect, btn, &default_cap, state, client);
+    }
+}
+
+fn draw_single_fader(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    cell: Rect,
+    fader: u8,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    let resp = ui.interact(cell, ui.id().with(("hw_fader", fader)), Sense::click());
+    if resp.clicked() {
+        state.selected = SelectedControl::Fader(fader);
+        state.close_palette_picker(client);
+    }
+
+    let selected = state.selected == SelectedControl::Fader(fader);
+    if selected {
+        painter.rect(
+            cell.expand(2.0),
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(64, 156, 255, 24),
+            Stroke::new(1.5_f32, Color32::from_rgb(90, 175, 255)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let (title, sub) = state.fader_labels(fader);
+    let telemetry = state.faders[usize::from(fader)];
+
+    painter.text(
+        Pos2::new(cell.center().x, cell.min.y + 7.0),
+        Align2::CENTER_CENTER,
+        truncate_str(&title, 9),
+        FontId::proportional(9.5),
+        Color32::from_rgb(220, 224, 232),
+    );
+
+    let slot_top = cell.min.y + 18.0;
+    let slot_bottom = (cell.max.y - 16.0).max(slot_top + 24.0);
+    let slot_h = slot_bottom - slot_top;
+    let slot_rect = Rect::from_center_size(
+        Pos2::new(cell.center().x, (slot_top + slot_bottom) * 0.5),
+        Vec2::new(8.0, slot_h),
+    );
+    painter.rect(
+        slot_rect,
+        CornerRadius::same(3),
+        Color32::from_rgb(12, 14, 18),
+        Stroke::new(1.0_f32, Color32::from_rgb(56, 60, 72)),
+        egui::StrokeKind::Inside,
+    );
+
+    let uncaught = telemetry.target_value.is_some() && !telemetry.caught;
+    let fill_color = if uncaught {
+        Color32::from_rgb(245, 178, 48)
+    } else if telemetry.hw_value.is_some() || telemetry.target_value.is_some() {
+        Color32::from_rgb(64, 214, 112)
+    } else {
+        Color32::from_rgb(96, 104, 120)
+    };
+
+    if let Some(target) = telemetry.target_value {
+        let ty = slot_bottom - target.clamp(0.0, 1.0) * slot_h;
+        painter.line_segment(
+            [
+                Pos2::new(slot_rect.min.x - 5.0, ty),
+                Pos2::new(slot_rect.max.x + 5.0, ty),
+            ],
+            Stroke::new(2.0_f32, Color32::from_rgb(255, 204, 64)),
+        );
+    }
+
+    let hw_norm = telemetry.hw_value.map_or(0.0_f32, |v| f32::from(v) / 127.0);
+    let cap_y = slot_bottom - hw_norm * slot_h;
+    if telemetry.hw_value.is_some() {
+        let fill_rect = Rect::from_min_max(
+            Pos2::new(slot_rect.min.x + 1.5, cap_y),
+            Pos2::new(slot_rect.max.x - 1.5, slot_bottom - 1.0),
+        );
+        painter.rect_filled(fill_rect, CornerRadius::same(2), fill_color);
+    }
+
+    // Fader cap
+    let cap_rect = Rect::from_center_size(Pos2::new(cell.center().x, cap_y), Vec2::new(22.0, 9.0));
+    painter.rect(
+        cap_rect,
+        CornerRadius::same(2),
+        if fader == 8 {
+            Color32::from_rgb(76, 86, 104)
+        } else {
+            Color32::from_rgb(56, 62, 74)
+        },
+        Stroke::new(1.0_f32, Color32::from_rgb(138, 146, 164)),
+        egui::StrokeKind::Inside,
+    );
+
+    painter.text(
+        Pos2::new(cell.center().x, cell.max.y - 6.0),
+        Align2::CENTER_CENTER,
+        truncate_str(&sub, 10),
+        FontId::proportional(9.0),
+        Color32::from_rgb(154, 162, 178),
+    );
+
+    if resp.hovered() {
+        let hw_str = telemetry
+            .hw_value
+            .map_or_else(|| "-".to_string(), |v| v.to_string());
+        let tgt_str = telemetry
+            .target_value
+            .map_or_else(|| "-".to_string(), |v| format!("{:.2}", v));
+        resp.on_hover_text(format!(
+            "{title}\n{sub}\nHW: {hw_str} | Target: {tgt_str} | Caught: {}",
+            telemetry.caught
+        ));
+    }
+}
+
+fn draw_oled_widget(painter: &egui::Painter, rect: Rect, state: &GuiState) {
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        Color32::from_rgb(8, 12, 16),
+        Stroke::new(1.2_f32, Color32::from_rgb(66, 82, 102)),
+        egui::StrokeKind::Inside,
+    );
+    let line_h = rect.height() / 3.0;
+    for (idx, line) in state.oled_lines.iter().enumerate() {
+        let color = if idx == 0 {
+            Color32::from_rgb(130, 224, 255)
+        } else {
+            Color32::from_rgb(232, 240, 248)
+        };
+        let y = rect.min.y + line_h * (idx as f32 + 0.5);
+        painter.text(
+            Pos2::new(rect.min.x + 6.0, y),
+            Align2::LEFT_CENTER,
+            truncate_str(line, 16),
+            FontId::monospace(9.5),
+            color,
+        );
+    }
+}
+
+fn draw_shift_button(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, state: &mut GuiState) {
+    let shift_resp = ui.interact(rect, ui.id().with("hw_shift"), Sense::click());
     if shift_resp.clicked() {
         state.shift_inspect = !state.shift_inspect;
     }
@@ -79,67 +596,64 @@ fn draw_left_strip(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, state
         Color32::from_rgb(210, 214, 222)
     };
     painter.rect(
-        shift_rect,
+        rect,
         CornerRadius::same(5),
         shift_bg,
         Stroke::new(1.0_f32, Color32::from_rgb(86, 92, 106)),
         egui::StrokeKind::Inside,
     );
     painter.text(
-        shift_rect.center(),
+        rect.center(),
         Align2::CENTER_CENTER,
         if state.shift_held {
             "SHIFT (HW)"
         } else {
             "SHIFT"
         },
-        FontId::proportional(11.0),
+        FontId::proportional(10.5),
         shift_fg,
     );
     shift_resp.on_hover_text(
-        "Click to toggle Shift-layer button view (Port 1 hardware Shift also highlights live)",
+        "Click to toggle Shift-layer button view (hardware Shift also highlights live)",
     );
+}
 
-    // Octave - / + indicators (Port 1 non-editable)
-    let oct_top = shift_rect.max.y + 8.0;
-    let oct_h = 24.0;
-    let half_w = (rect.width() - 6.0) * 0.5;
-    for (i, label) in ["Oct -", "Oct +"].iter().enumerate() {
-        let r = Rect::from_min_size(
-            Pos2::new(rect.min.x + (i as f32) * (half_w + 6.0), oct_top),
-            Vec2::new(half_w, oct_h),
-        );
-        painter.rect(
-            r,
-            CornerRadius::same(4),
-            Color32::from_rgb(35, 38, 45),
-            Stroke::new(1.0_f32, Color32::from_rgb(58, 62, 72)),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            *label,
-            FontId::proportional(9.5),
-            Color32::from_rgb(138, 144, 158),
-        );
-    }
+fn draw_static_badge(painter: &egui::Painter, rect: Rect, label: &str) {
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        Color32::from_rgb(35, 38, 45),
+        Stroke::new(1.0_f32, Color32::from_rgb(58, 62, 72)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(9.5),
+        Color32::from_rgb(138, 144, 158),
+    );
+}
 
-    // Decorative Pitch & Mod touch strips (Port 1)
-    let strip_top = oct_top + oct_h + 12.0;
-    let strip_h = (rect.max.y - strip_top - 16.0).max(60.0);
-    let strip_w = (rect.width() - 14.0) * 0.5;
+fn draw_touch_strips(
+    painter: &egui::Painter,
+    x_start: f32,
+    strip_top: f32,
+    total_w: f32,
+    strip_h: f32,
+    is_touch_strip: bool,
+) {
+    let strip_w = (total_w - 14.0) * 0.5;
     for (i, label) in ["Pitch", "Mod"].iter().enumerate() {
-        let x = rect.min.x + 2.0 + (i as f32) * (strip_w + 10.0);
+        let x = x_start + 2.0 + (i as f32) * (strip_w + 10.0);
         let strip_rect = Rect::from_min_size(Pos2::new(x, strip_top), Vec2::new(strip_w, strip_h));
         painter.rect(
             strip_rect,
-            CornerRadius::same(6),
+            CornerRadius::same(if is_touch_strip { 6 } else { 4 }),
             Color32::from_rgb(16, 18, 22),
             Stroke::new(1.0_f32, Color32::from_rgb(60, 64, 74)),
             egui::StrokeKind::Inside,
         );
-        // Subtle capacitive strip center/bottom notch
         let marker_y = if i == 0 {
             strip_rect.center().y
         } else {
@@ -150,16 +664,45 @@ fn draw_left_strip(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, state
                 Pos2::new(strip_rect.min.x + 5.0, marker_y),
                 Pos2::new(strip_rect.max.x - 5.0, marker_y),
             ],
-            Stroke::new(2.0_f32, Color32::from_rgb(76, 84, 98)),
+            Stroke::new(
+                if is_touch_strip { 2.0_f32 } else { 4.0_f32 },
+                Color32::from_rgb(86, 94, 110),
+            ),
         );
         painter.text(
-            Pos2::new(strip_rect.center().x, strip_rect.max.y + 8.0),
+            Pos2::new(strip_rect.center().x, strip_rect.max.y + 7.0),
             Align2::CENTER_CENTER,
             *label,
-            FontId::proportional(9.5),
+            FontId::proportional(9.0),
             Color32::from_rgb(130, 136, 150),
         );
     }
+}
+
+fn draw_left_strip_mk3(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &mut GuiState,
+) {
+    let shift_h = 30.0;
+    let shift_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), shift_h));
+    draw_shift_button(ui, painter, shift_rect, state);
+
+    let oct_top = shift_rect.max.y + 8.0;
+    let oct_h = 24.0;
+    let half_w = (rect.width() - 6.0) * 0.5;
+    for (i, label) in ["Oct -", "Oct +"].iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(rect.min.x + (i as f32) * (half_w + 6.0), oct_top),
+            Vec2::new(half_w, oct_h),
+        );
+        draw_static_badge(painter, r, label);
+    }
+
+    let strip_top = oct_top + oct_h + 12.0;
+    let strip_h = (rect.max.y - strip_top - 16.0).max(60.0);
+    draw_touch_strips(painter, rect.min.x, strip_top, rect.width(), strip_h, true);
 }
 
 fn draw_center_pots_and_pads(
@@ -168,23 +711,51 @@ fn draw_center_pots_and_pads(
     rect: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    show_mk4_pad_nav: bool,
 ) {
-    let col_gap = 8.0;
-    let col_w = (rect.width() - col_gap * 7.0) / 8.0;
+    let nav_w = if show_mk4_pad_nav { 38.0 } else { 0.0 };
+    let nav_gap = if show_mk4_pad_nav { 6.0 } else { 0.0 };
+    let grid_x = rect.min.x + nav_w + nav_gap;
+    let grid_w = (rect.width() - nav_w - nav_gap).max(260.0);
 
-    // Top row: 8 Rotary Knobs aligned over the 8 pad columns
-    let knob_row_h = (rect.height() * 0.36).clamp(86.0, 118.0);
+    let col_gap = 8.0;
+    let col_w = (grid_w - col_gap * 7.0) / 8.0;
+
+    // Top row: 8 Rotary Knobs/Encoders aligned over the 8 pad columns
+    let knob_row_h = (rect.height() * 0.36).clamp(78.0, 114.0);
     for pot in 0..8u8 {
-        let x = rect.min.x + f32::from(pot) * (col_w + col_gap);
+        let x = grid_x + f32::from(pot) * (col_w + col_gap);
         let cell = Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(col_w, knob_row_h));
         draw_rotary_knob(ui, painter, cell, pot, state, client);
     }
 
     // Center 2x8 RGB Pad Grid
-    let pad_top = rect.min.y + knob_row_h + 10.0;
-    let pad_area_h = (rect.max.y - pad_top).max(110.0);
+    let pad_top = rect.min.y + knob_row_h + 8.0;
+    let pad_area_h = (rect.max.y - pad_top).max(96.0);
     let row_gap = 8.0;
     let pad_h = (pad_area_h - row_gap) * 0.5;
+
+    if show_mk4_pad_nav {
+        let up_rect = Rect::from_min_size(Pos2::new(rect.min.x, pad_top), Vec2::new(nav_w, pad_h));
+        let down_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x, pad_top + pad_h + row_gap),
+            Vec2::new(nav_w, pad_h),
+        );
+        let mini_shift =
+            state.effective_device_model() == DeviceModel::MiniMk4 && state.effective_shift();
+        let (up_btn, up_lbl) = if mini_shift {
+            (ControlButton::TrackLeft, "Track <")
+        } else {
+            (ControlButton::PadUp, "Pad ^")
+        };
+        let (down_btn, down_lbl) = if mini_shift {
+            (ControlButton::TrackRight, "Track >")
+        } else {
+            (ControlButton::PadDown, "Pad v")
+        };
+        draw_control_button(ui, painter, up_rect, up_btn, up_lbl, state, client);
+        draw_control_button(ui, painter, down_rect, down_btn, down_lbl, state, client);
+    }
 
     let time = ui.input(|i| i.time);
     let mut any_animated = false;
@@ -192,7 +763,7 @@ fn draw_center_pots_and_pads(
     for row in 0..2u8 {
         for col in 0..8u8 {
             let pad = row * 8 + col;
-            let x = rect.min.x + f32::from(col) * (col_w + col_gap);
+            let x = grid_x + f32::from(col) * (col_w + col_gap);
             let y = pad_top + f32::from(row) * (pad_h + row_gap);
             let pad_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(col_w, pad_h));
             if draw_rgb_pad(ui, painter, pad_rect, pad, time, state, client) {
@@ -234,19 +805,17 @@ fn draw_rotary_knob(
     let (title, sub) = state.pot_labels(pot);
     let telemetry = state.pots[usize::from(pot)];
 
-    // Short label above dial
     painter.text(
         Pos2::new(cell.center().x, cell.min.y + 7.0),
         Align2::CENTER_CENTER,
         truncate_str(&title, 10),
-        FontId::proportional(10.0),
+        FontId::proportional(9.5),
         Color32::from_rgb(220, 224, 232),
     );
 
-    let radius = ((cell.width().min(cell.height() - 34.0)) * 0.42).clamp(16.0, 26.0);
-    let center = Pos2::new(cell.center().x, cell.min.y + 18.0 + radius);
+    let radius = ((cell.width().min(cell.height() - 32.0)) * 0.42).clamp(14.0, 25.0);
+    let center = Pos2::new(cell.center().x, cell.min.y + 17.0 + radius);
 
-    // Knob body
     painter.circle_filled(center, radius - 3.0, Color32::from_rgb(38, 42, 50));
     painter.circle_stroke(
         center,
@@ -254,11 +823,9 @@ fn draw_rotary_knob(
         Stroke::new(1.0_f32, Color32::from_rgb(76, 82, 96)),
     );
 
-    // Sweep angle: -225 deg (7:30 o'clock) to +45 deg (4:30 o'clock) in screen coordinates (+y down)
-    let start_angle = 0.75 * PI; // 135 deg (bottom-left)
-    let sweep_total = 1.5 * PI; // 270 deg clockwise
+    let start_angle = 0.75 * PI;
+    let sweep_total = 1.5 * PI;
 
-    // Background track arc
     draw_arc(
         painter,
         center,
@@ -269,7 +836,6 @@ fn draw_rotary_knob(
         false,
     );
 
-    // Status ring color: green when caught, amber dashed when uncaught in Pickup/Scale
     let ring_color = if telemetry.target_value.is_some() && !telemetry.caught {
         Color32::from_rgb(245, 178, 48)
     } else if telemetry.hw_value.is_some() || telemetry.target_value.is_some() {
@@ -279,7 +845,6 @@ fn draw_rotary_knob(
     };
     let uncaught = telemetry.target_value.is_some() && !telemetry.caught;
 
-    // Physical hardware arc + pointer line
     if let Some(hw) = telemetry.hw_value {
         let norm = f32::from(hw) / 127.0;
         let end_angle = start_angle + norm * sweep_total;
@@ -298,7 +863,6 @@ fn draw_rotary_knob(
             Stroke::new(2.0_f32, Color32::from_rgb(240, 244, 250)),
         );
     } else {
-        // Default neutral indicator dot
         let angle = start_angle + 0.5 * sweep_total;
         let dir = Vec2::new(angle.cos(), angle.sin());
         painter.line_segment(
@@ -307,7 +871,6 @@ fn draw_rotary_knob(
         );
     }
 
-    // Target value tick marker on outer perimeter
     if let Some(target) = telemetry.target_value {
         let t_angle = start_angle + target.clamp(0.0, 1.0) * sweep_total;
         let dir = Vec2::new(t_angle.cos(), t_angle.sin());
@@ -322,12 +885,11 @@ fn draw_rotary_knob(
         );
     }
 
-    // Mapped CC/OSC summary below dial
     painter.text(
-        Pos2::new(cell.center().x, cell.max.y - 7.0),
+        Pos2::new(cell.center().x, cell.max.y - 6.0),
         Align2::CENTER_CENTER,
         truncate_str(&sub, 12),
-        FontId::proportional(9.5),
+        FontId::proportional(9.0),
         Color32::from_rgb(154, 162, 178),
     );
 
@@ -475,7 +1037,6 @@ fn draw_rgb_pad(
     let text_color = Color32::from_rgb(text_rgb.0, text_rgb.1, text_rgb.2);
     let muted_color = Color32::from_rgba_unmultiplied(text_rgb.0, text_rgb.1, text_rgb.2, 185);
 
-    // Pad index corner badge (1..16)
     painter.text(
         Pos2::new(rect.min.x + 4.0, rect.min.y + 3.0),
         Align2::LEFT_TOP,
@@ -491,15 +1052,15 @@ fn draw_rgb_pad(
             Pos2::new(rect.center().x, rect.center().y + y_off),
             Align2::CENTER_CENTER,
             truncate_str(&primary, 10),
-            FontId::proportional(11.0),
+            FontId::proportional(10.5),
             text_color,
         );
         if !secondary.is_empty() {
             painter.text(
-                Pos2::new(rect.center().x, rect.center().y + 11.0),
+                Pos2::new(rect.center().x, rect.center().y + 10.0),
                 Align2::CENTER_CENTER,
                 truncate_str(&secondary, 11),
-                FontId::proportional(9.0),
+                FontId::proportional(8.5),
                 muted_color,
             );
         }
@@ -517,7 +1078,7 @@ fn draw_rgb_pad(
     animated
 }
 
-fn draw_right_cluster(
+fn draw_right_cluster_mk3(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     rect: Rect,
@@ -529,7 +1090,6 @@ fn draw_right_cluster(
     let btn_h = (rect.height() - row_gap * 3.0) / 4.0;
     let half_w = (rect.width() - 6.0) * 0.5;
 
-    // Row 0: Arp (Shift: Track <) | Fixed Chord (Shift: Track >)
     let r0_y = rect.min.y;
     let arp_rect = Rect::from_min_size(Pos2::new(rect.min.x, r0_y), Vec2::new(half_w, btn_h));
     let fc_rect = Rect::from_min_size(
@@ -555,7 +1115,6 @@ fn draw_right_cluster(
         client,
     );
 
-    // Row 1: Scene Launch (> / Shift: Up)
     let r1_y = r0_y + btn_h + row_gap;
     let scene_btn = if shift {
         ControlButton::ShiftSceneUp
@@ -574,7 +1133,6 @@ fn draw_right_cluster(
         client,
     );
 
-    // Row 2: Stop/Solo/Mute (Shift: Down)
     let r2_y = r1_y + btn_h + row_gap;
     let ssm_btn = if shift {
         ControlButton::ShiftSceneDown
@@ -596,7 +1154,6 @@ fn draw_right_cluster(
         client,
     );
 
-    // Row 3: Play | Record (Shift: Capture MIDI)
     let r3_y = r2_y + btn_h + row_gap;
     let play_rect = Rect::from_min_size(Pos2::new(rect.min.x, r3_y), Vec2::new(half_w, btn_h));
     let rec_rect = Rect::from_min_size(
@@ -644,9 +1201,10 @@ fn draw_control_button(
     }
 
     let selected = state.selected == SelectedControl::Button(button);
-    let bound = state
+    let entry = state
         .active_profile_ref()
-        .is_some_and(|p| p.buttons.contains_key(&button));
+        .and_then(|p| p.buttons.get(&button));
+    let bound = entry.is_some();
 
     let bg = if selected {
         Color32::from_rgb(56, 92, 148)
@@ -669,12 +1227,44 @@ fn draw_control_button(
         egui::StrokeKind::Inside,
     );
 
+    // Show subtle LED color indicator dot for RGB/Mono buttons when bound
+    let model = state.effective_device_model();
+    let led_kind = state
+        .draft_config
+        .build_button_map_for_model(model)
+        .led_kind(button);
+    if let Some(btn_entry) = entry {
+        let idle_color = match &btn_entry.action {
+            ButtonAction::Osc { color_idle, .. } | ButtonAction::Cc { color_idle, .. } => {
+                Some(color_idle.index())
+            }
+            _ => None,
+        };
+        if let Some(c) = idle_color.filter(|&c| c > 0) {
+            let dot_color = match led_kind {
+                ButtonLedKind::Monochrome => Color32::from_rgb(220, 226, 236),
+                ButtonLedKind::Rgb | ButtonLedKind::DirectChannel => {
+                    let (r, g, b) = palette_rgb(c);
+                    Color32::from_rgb(r, g, b)
+                }
+                ButtonLedKind::None => Color32::TRANSPARENT,
+            };
+            if dot_color != Color32::TRANSPARENT {
+                painter.circle_filled(
+                    Pos2::new(rect.min.x + 6.0, rect.min.y + 6.0),
+                    2.5,
+                    dot_color,
+                );
+            }
+        }
+    }
+
     let label = state.button_label(button, default_caption);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
-        truncate_str(&label, 14),
-        FontId::proportional(10.0),
+        truncate_str(&label, 12),
+        FontId::proportional(9.5),
         if bound || selected {
             Color32::from_rgb(236, 240, 248)
         } else {

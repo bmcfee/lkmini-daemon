@@ -322,7 +322,7 @@ fn run_hotplug_monitor(
             });
 
             if !still_present {
-                warn!(port = %in_name, "Launchkey Mini MK3 Port 2 disconnected");
+                warn!(port = %in_name, "Launchkey DAW Port 2 disconnected");
                 hw_in_conn = None;
                 if let Ok(mut g) = hardware_out.lock() {
                     if let Some(ref mut hw) = *g {
@@ -354,7 +354,7 @@ fn run_hotplug_monitor(
                         info!(
                             in_port = %in_name,
                             out_port = %port_label,
-                            "connected to Launchkey Mini MK3 Port 2"
+                            "connected to Launchkey DAW Port 2"
                         );
                         if let Ok(mut g) = hardware_out.lock() {
                             *g = Some(hw_out);
@@ -367,16 +367,16 @@ fn run_hotplug_monitor(
                     }
                     Err(DaemonError::PortNotFound(_)) => {
                         if !logged_waiting {
-                            info!("waiting for Launchkey Mini MK3 Port 2...");
+                            info!("waiting for Launchkey DAW Port 2...");
                             logged_waiting = true;
                         }
                     }
                     Err(err) => {
-                        warn!(error = %err, "error connecting to Launchkey Mini MK3 Port 2");
+                        warn!(error = %err, "error connecting to Launchkey DAW Port 2");
                     }
                 }
             } else if !logged_waiting {
-                info!("waiting for Launchkey Mini MK3 Port 2...");
+                info!("waiting for Launchkey DAW Port 2...");
                 logged_waiting = true;
             }
         }
@@ -508,6 +508,43 @@ mod tests {
         let terms = vec!["Launchkey Mini MK3".to_string(), "DAW".to_string()];
         assert_eq!(
             find_hardware_port_index(&ports, Some("Port B"), &terms, &[]),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn matches_mk3_and_all_mk4_alsa_port_names() {
+        let terms = vec!["Launchkey".to_string(), "DAW".to_string()];
+        let ignore = [
+            "lkmini-daemon Out",
+            "lkmini-daemon Clock/In",
+            "lkmini-daemon",
+        ];
+
+        let mk4_mini = vec![
+            "Launchkey Mini MK4 25:Launchkey Mini MK4 25 MIDI 24:0".to_string(),
+            "Launchkey Mini MK4 25:Launchkey Mini MK4 25 DAW 24:1".to_string(),
+        ];
+        assert_eq!(
+            find_hardware_port_index(&mk4_mini, None, &terms, &ignore),
+            Some(1)
+        );
+
+        let mk4_49 = vec![
+            "Launchkey MK4 49:Launchkey MK4 49 MIDI Out 24:0".to_string(),
+            "Launchkey MK4 49:Launchkey MK4 49 DAW Out 24:1".to_string(),
+        ];
+        assert_eq!(
+            find_hardware_port_index(&mk4_49, None, &terms, &ignore),
+            Some(1)
+        );
+
+        let mk4_fallback = vec![
+            "Launchkey MK4 37:Launchkey MK4 37 MIDI 1 24:0".to_string(),
+            "Launchkey MK4 37:Launchkey MK4 37 MIDI 2 24:1".to_string(),
+        ];
+        assert_eq!(
+            find_hardware_port_index(&mk4_fallback, None, &terms, &ignore),
             Some(1)
         );
     }

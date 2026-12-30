@@ -6,11 +6,12 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use crate::device::{DeviceModel, DeviceModelSetting};
 use crate::error::{DaemonError, Result};
 use crate::ipc::atomic_write_config;
 use crate::protocol::{
-    named_palette_color, ButtonAddress, ButtonMap, ControlButton, LedMode, PotMode,
-    MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
+    named_palette_color, ButtonAddress, ButtonMap, ControlButton, FaderMode, LedMode, PotMode,
+    FADER_COUNT, MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
 };
 
 /// Bundled REAPER (`Default.ReaperOSC`) starter configuration.
@@ -153,6 +154,7 @@ impl Config {
                     pads: Vec::new(),
                 }],
                 pot_banks: Vec::new(),
+                fader_banks: Vec::new(),
                 buttons: BTreeMap::new(),
             },
         );
@@ -220,9 +222,14 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Build the effective `ButtonMap` by merging default constants with `midi.button_overrides`.
+    /// Build the effective `ButtonMap` for Launchkey Mini MK3 (backward-compatible helper).
     pub fn build_button_map(&self) -> ButtonMap {
-        let mut map = ButtonMap::default();
+        self.build_button_map_for_model(DeviceModel::MiniMk3)
+    }
+
+    /// Build the effective `ButtonMap` for `model` by merging defaults with `midi.button_overrides`.
+    pub fn build_button_map_for_model(&self, model: DeviceModel) -> ButtonMap {
+        let mut map = ButtonMap::for_model(model);
         for (&btn, ov) in &self.midi.button_overrides {
             map.set(
                 btn,
@@ -286,6 +293,15 @@ impl Config {
                     self.osc.target_addr
                 ))
             })?;
+        }
+
+        if !self.midi.relative_step_size.is_finite()
+            || !(0.001..=0.5).contains(&self.midi.relative_step_size)
+        {
+            return Err(DaemonError::ConfigValidation(format!(
+                "midi.relative_step_size ({}) must be finite and in 0.001..=0.5",
+                self.midi.relative_step_size
+            )));
         }
 
         for (btn, ov) in &self.midi.button_overrides {
@@ -372,35 +388,34 @@ impl Config {
                     )));
                 }
                 seen_pots[usize::from(entry.pot)] = true;
-                match &entry.action {
-                    PotAction::Cc {
-                        channel,
-                        cc,
-                        min,
-                        max,
-                    } => {
-                        validate_channel(*channel, &ctx)?;
-                        validate_u7(*cc, &format!("{ctx}.cc"))?;
-                        validate_u7(*min, &format!("{ctx}.min"))?;
-                        validate_u7(*max, &format!("{ctx}.max"))?;
-                    }
-                    PotAction::Osc {
-                        address,
-                        min,
-                        max,
-                        feedback_address,
-                    } => {
-                        validate_osc_address(address, &format!("{ctx}.address"))?;
-                        if let Some(ref fb) = feedback_address {
-                            validate_osc_address(fb, &format!("{ctx}.feedback_address"))?;
-                        }
-                        if (max - min).abs() <= f32::EPSILON {
-                            return Err(DaemonError::ConfigValidation(format!(
-                                "{ctx}: OSC min ({min}) and max ({max}) must differ"
-                            )));
-                        }
-                    }
+                validate_pot_action(&entry.action, &ctx)?;
+            }
+        }
+
+        for (idx, fader_bank) in profile.fader_banks.iter().enumerate() {
+            let bctx = format!("profile '{name}' fader_banks[{idx}]");
+            if let Some(ref pb) = fader_bank.pad_bank {
+                if !bank_names.contains(pb.as_str()) {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{bctx}: referenced pad_bank '{pb}' does not exist"
+                    )));
                 }
+            }
+            let mut seen_faders = [false; FADER_COUNT];
+            for entry in &fader_bank.faders {
+                let ctx = format!("{bctx} fader {}", entry.fader);
+                if usize::from(entry.fader) >= FADER_COUNT {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: fader index must be in 0..=8"
+                    )));
+                }
+                if seen_faders[usize::from(entry.fader)] {
+                    return Err(DaemonError::ConfigValidation(format!(
+                        "{ctx}: duplicate fader definition"
+                    )));
+                }
+                seen_faders[usize::from(entry.fader)] = true;
+                validate_pot_action(&entry.action, &ctx)?;
             }
         }
 
@@ -575,10 +590,52 @@ fn validate_osc_address(addr: &str, ctx: &str) -> Result<()> {
     }
 }
 
+fn validate_pot_action(action: &PotAction, ctx: &str) -> Result<()> {
+    match action {
+        PotAction::Cc {
+            channel,
+            cc,
+            min,
+            max,
+        } => {
+            validate_channel(*channel, ctx)?;
+            validate_u7(*cc, &format!("{ctx}.cc"))?;
+            validate_u7(*min, &format!("{ctx}.min"))?;
+            validate_u7(*max, &format!("{ctx}.max"))?;
+        }
+        PotAction::Osc {
+            address,
+            min,
+            max,
+            feedback_address,
+        } => {
+            validate_osc_address(address, &format!("{ctx}.address"))?;
+            if let Some(ref fb) = feedback_address {
+                validate_osc_address(fb, &format!("{ctx}.feedback_address"))?;
+            }
+            if (max - min).abs() <= f32::EPSILON {
+                return Err(DaemonError::ConfigValidation(format!(
+                    "{ctx}: OSC min ({min}) and max ({max}) must differ"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// MIDI subsystem configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct MidiConfig {
-    /// Substrings used to match Launchkey Mini MK3 Port 2 (case-insensitive).
+    /// Hardware device model selection (`auto` detects from port name & MIDI Device Inquiry).
+    #[serde(default)]
+    pub device_model: DeviceModelSetting,
+    /// Enable SysEx OLED display feedback on MK4 models.
+    #[serde(default = "default_true")]
+    pub oled_enabled: bool,
+    /// Normalized step increment per relative encoder tick (MK4 Transport mode).
+    #[serde(default = "default_relative_step_size")]
+    pub relative_step_size: f32,
+    /// Substrings used to match Launchkey Port 2 (case-insensitive).
     #[serde(default = "default_hardware_match")]
     pub hardware_port_match: Vec<String>,
     /// Optional explicit port substring override (CLI `--port` takes precedence).
@@ -604,6 +661,9 @@ pub struct MidiConfig {
 impl Default for MidiConfig {
     fn default() -> Self {
         Self {
+            device_model: DeviceModelSetting::Auto,
+            oled_enabled: true,
+            relative_step_size: default_relative_step_size(),
             hardware_port_match: default_hardware_match(),
             hardware_port_override: None,
             virtual_out_name: default_virtual_out_name(),
@@ -651,7 +711,7 @@ pub struct TakeoverConfig {
     pub mode: TakeoverMode,
 }
 
-/// A named profile containing pad banks, pot banks, and control button bindings.
+/// A named profile containing pad banks, pot banks, fader banks, and control button bindings.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -662,6 +722,8 @@ pub struct ProfileConfig {
     pub banks: Vec<PadBankConfig>,
     #[serde(default)]
     pub pot_banks: Vec<PotBankConfig>,
+    #[serde(default)]
+    pub fader_banks: Vec<FaderBankConfig>,
     #[serde(default)]
     pub buttons: BTreeMap<ControlButton, ButtonEntry>,
 }
@@ -707,6 +769,31 @@ impl ProfileConfig {
                 self.pot_banks
                     .iter()
                     .position(|pb| pb.pot_mode.is_none() && pb.pad_bank.is_none())
+            })
+    }
+
+    /// Resolve the active fader bank index for `(fader_mode, pad_bank_name)` using the same
+    /// 4-tier specificity priority as `resolve_pot_bank`.
+    pub fn resolve_fader_bank(&self, fader_mode: FaderMode, pad_bank_name: &str) -> Option<usize> {
+        self.fader_banks
+            .iter()
+            .position(|fb| {
+                fb.fader_mode == Some(fader_mode) && fb.pad_bank.as_deref() == Some(pad_bank_name)
+            })
+            .or_else(|| {
+                self.fader_banks
+                    .iter()
+                    .position(|fb| fb.fader_mode == Some(fader_mode) && fb.pad_bank.is_none())
+            })
+            .or_else(|| {
+                self.fader_banks.iter().position(|fb| {
+                    fb.fader_mode.is_none() && fb.pad_bank.as_deref() == Some(pad_bank_name)
+                })
+            })
+            .or_else(|| {
+                self.fader_banks
+                    .iter()
+                    .position(|fb| fb.fader_mode.is_none() && fb.pad_bank.is_none())
             })
     }
 }
@@ -994,6 +1081,30 @@ pub enum PotAction {
     },
 }
 
+/// Fader bank definition for MK4 49/61/88 keyed by hardware `FaderMode` and/or pad bank name.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct FaderBankConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fader_mode: Option<FaderMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_bank: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<TakeoverMode>,
+    #[serde(default)]
+    pub faders: Vec<FaderEntry>,
+}
+
+/// A single fader assignment (`0..=8`: `0..=7` track faders, `8` master fader).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct FaderEntry {
+    pub fader: u8,
+    /// Optional human-readable label displayed in `lkmini-gui` and MK4 OLED.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub action: PotAction,
+}
+
 /// A single control button binding with an optional display label.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ButtonEntry {
@@ -1055,7 +1166,11 @@ pub enum ButtonAction {
 }
 
 fn default_hardware_match() -> Vec<String> {
-    vec!["Launchkey Mini MK3".to_string(), "DAW".to_string()]
+    vec!["Launchkey".to_string(), "DAW".to_string()]
+}
+
+const fn default_relative_step_size() -> f32 {
+    1.0 / 64.0
 }
 
 fn default_virtual_out_name() -> String {
@@ -1210,5 +1325,100 @@ channel = 1
 notes = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64]
 "#;
         assert!(Config::parse_str(oversized_chord, Path::new("inline")).is_err());
+    }
+
+    #[test]
+    fn mk4_pot_aliases_fader_banks_and_validation() {
+        let toml = r#"
+[midi]
+device_model = "mk4_full"
+oled_enabled = true
+relative_step_size = 0.02
+
+[profiles.mk4]
+default_bank = "main"
+default_pot_mode = "plugin"
+
+[[profiles.mk4.banks]]
+name = "main"
+
+[[profiles.mk4.pot_banks]]
+pot_mode = "plugin"
+
+[[profiles.mk4.pot_banks.pots]]
+pot = 0
+label = "Cutoff"
+type = "osc"
+address = "/fxparam/1/value"
+
+[[profiles.mk4.pot_banks]]
+pot_mode = "mixer"
+
+[[profiles.mk4.pot_banks]]
+pot_mode = "sends"
+
+[[profiles.mk4.pot_banks]]
+pot_mode = "transport"
+
+[[profiles.mk4.pot_banks]]
+pot_mode = "custom_1"
+
+[[profiles.mk4.fader_banks]]
+fader_mode = "volume"
+
+[[profiles.mk4.fader_banks.faders]]
+fader = 0
+label = "Vol 1"
+type = "osc"
+address = "/track/1/volume"
+
+[[profiles.mk4.fader_banks.faders]]
+fader = 8
+label = "Master"
+type = "osc"
+address = "/master/volume"
+
+[profiles.mk4.buttons.stop]
+type = "osc"
+address = "/stop"
+
+[profiles.mk4.buttons.fader_button_1]
+type = "osc"
+address = "/track/1/recarm/toggle"
+"#;
+        let cfg = Config::parse_str(toml, Path::new("mk4.toml")).expect("valid mk4 config");
+        let prof = &cfg.profiles["mk4"];
+        assert_eq!(prof.default_pot_mode, PotMode::Device);
+        assert_eq!(prof.resolve_pot_bank(PotMode::Device, "main"), Some(0));
+        assert_eq!(prof.resolve_pot_bank(PotMode::Volume, "main"), Some(1));
+        assert_eq!(prof.resolve_pot_bank(PotMode::SendA, "main"), Some(2));
+        assert_eq!(prof.resolve_pot_bank(PotMode::Transport, "main"), Some(3));
+        assert_eq!(prof.resolve_pot_bank(PotMode::Custom, "main"), Some(4));
+        assert_eq!(prof.resolve_fader_bank(FaderMode::Volume, "main"), Some(0));
+
+        // Reject invalid fader index (>= 9)
+        let bad_fader = r#"
+[profiles.test]
+[[profiles.test.banks]]
+name = "b1"
+[[profiles.test.fader_banks]]
+fader_mode = "volume"
+[[profiles.test.fader_banks.faders]]
+fader = 9
+type = "cc"
+channel = 1
+cc = 7
+"#;
+        assert!(Config::parse_str(bad_fader, Path::new("bad_fader.toml")).is_err());
+
+        // Reject out-of-range relative_step_size
+        let bad_step = r#"
+[midi]
+relative_step_size = 0.0
+[profiles.test]
+[[profiles.test.banks]]
+name = "b1"
+"#;
+        assert!(Config::parse_str(bad_step, Path::new("bad_step.toml")).is_err());
     }
 }

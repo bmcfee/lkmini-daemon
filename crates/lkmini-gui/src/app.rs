@@ -1,7 +1,8 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
 use lkmini_core::config::{Config, PadBankConfig, ProfileConfig};
+use lkmini_core::device::{DeviceModel, DeviceModelSetting};
 use lkmini_core::ipc::GuiToDaemon;
-use lkmini_core::protocol::PotMode;
+use lkmini_core::protocol::{FaderMode, PotMode};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -11,12 +12,15 @@ use crate::mockup::show_hardware_mockup;
 use crate::state::GuiState;
 
 pub const FULL_WINDOW_SIZE: [f32; 2] = [1180.0, 560.0];
+pub const FULL_WINDOW_SIZE_FADERS: [f32; 2] = [1180.0, 680.0];
 pub const HUD_WINDOW_SIZE: [f32; 2] = [840.0, 355.0];
+pub const HUD_WINDOW_SIZE_FADERS: [f32; 2] = [840.0, 475.0];
 
 pub struct LkminiGuiApp {
     state: GuiState,
     client: IpcClient,
     last_hud_mode: bool,
+    last_has_faders: bool,
 }
 
 impl LkminiGuiApp {
@@ -28,24 +32,29 @@ impl LkminiGuiApp {
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let state = GuiState::new_offline(config_path, hud_mode);
+        let has_faders = state.effective_device_model().has_faders();
         let client = IpcClient::start(socket_path, Some(cc.egui_ctx.clone()));
         Self {
             state,
             client,
             last_hud_mode: hud_mode,
+            last_has_faders: has_faders,
         }
     }
 
     fn sync_hud_viewport(&mut self, ctx: &egui::Context) {
-        if self.state.hud_mode != self.last_hud_mode {
+        let has_faders = self.state.effective_device_model().has_faders();
+        if self.state.hud_mode != self.last_hud_mode || has_faders != self.last_has_faders {
             self.last_hud_mode = self.state.hud_mode;
+            self.last_has_faders = has_faders;
             if self.state.hud_mode {
                 self.state.close_palette_picker(&self.client);
             }
-            let size = if self.state.hud_mode {
-                Vec2::from(HUD_WINDOW_SIZE)
-            } else {
-                Vec2::from(FULL_WINDOW_SIZE)
+            let size = match (self.state.hud_mode, has_faders) {
+                (true, true) => Vec2::from(HUD_WINDOW_SIZE_FADERS),
+                (true, false) => Vec2::from(HUD_WINDOW_SIZE),
+                (false, true) => Vec2::from(FULL_WINDOW_SIZE_FADERS),
+                (false, false) => Vec2::from(FULL_WINDOW_SIZE),
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
@@ -57,6 +66,7 @@ impl LkminiGuiApp {
         self.state.port_match_buf = None;
         self.state.ensure_valid_selection();
         self.state.refresh_offline_leds();
+        self.state.refresh_offline_oled();
         self.state.status_banner = Some((
             format!("Loaded {label} starter template — click Apply or Save to activate"),
             false,
@@ -103,15 +113,35 @@ impl LkminiGuiApp {
                     },
                     self.state.daemon_connected,
                 );
-                status_badge(
-                    ui,
-                    if self.state.device_connected {
-                        "Launchkey: Connected"
-                    } else {
-                        "Launchkey: Disconnected"
-                    },
-                    self.state.device_connected,
-                );
+                let model = self.state.effective_device_model();
+                let hw_badge = if self.state.device_connected {
+                    format!("Launchkey ({}): Connected", model.short_badge())
+                } else {
+                    "Launchkey: Disconnected".to_string()
+                };
+                status_badge(ui, &hw_badge, self.state.device_connected);
+
+                if !self.state.device_connected
+                    && self.state.draft_config.midi.device_model == DeviceModelSetting::Auto
+                {
+                    let prev_preview = self.state.offline_preview_model;
+                    egui::ComboBox::from_id_salt("offline_model_preview")
+                        .width(105.0)
+                        .selected_text(format!("View: {}", prev_preview.short_badge()))
+                        .show_ui(ui, |ui| {
+                            for m in DeviceModel::ALL {
+                                ui.selectable_value(
+                                    &mut self.state.offline_preview_model,
+                                    m,
+                                    m.display_name(),
+                                );
+                            }
+                        });
+                    if self.state.offline_preview_model != prev_preview {
+                        self.state.ensure_valid_selection();
+                        self.state.refresh_offline_oled();
+                    }
+                }
 
                 ui.separator();
 
@@ -134,6 +164,7 @@ impl LkminiGuiApp {
                         ));
                     } else {
                         self.state.refresh_offline_leds();
+                        self.state.refresh_offline_oled();
                     }
                 }
 
@@ -149,12 +180,14 @@ impl LkminiGuiApp {
                                 pads: Vec::new(),
                             }],
                             pot_banks: Vec::new(),
+                            fader_banks: Vec::new(),
                             buttons: BTreeMap::new(),
                         },
                     );
                     self.state.active_profile = name;
                     self.state.ensure_valid_selection();
                     self.state.refresh_offline_leds();
+                    self.state.refresh_offline_oled();
                 }
                 if ui
                     .small_button("Dup")
@@ -255,6 +288,7 @@ impl LkminiGuiApp {
                             self.client.send(GuiToDaemon::SelectBank(name.clone()));
                         } else {
                             self.state.refresh_offline_leds();
+                            self.state.refresh_offline_oled();
                         }
                     }
                 }
@@ -269,6 +303,7 @@ impl LkminiGuiApp {
                     }
                     self.state.active_bank = name;
                     self.state.refresh_offline_leds();
+                    self.state.refresh_offline_oled();
                 }
 
                 if let Some(mut buf) = self.state.rename_bank_buf.take() {
@@ -302,20 +337,52 @@ impl LkminiGuiApp {
 
                 ui.separator();
 
-                ui.label(RichText::new("Pot Mode:").strong());
-                for mode in PotMode::ALL {
+                let model = self.state.effective_device_model();
+                ui.label(
+                    RichText::new(if model.is_mk4() {
+                        "Encoder Mode:"
+                    } else {
+                        "Pot Mode:"
+                    })
+                    .strong(),
+                );
+                for &mode in model.supported_pot_modes() {
                     let selected = self.state.active_pot_mode == mode;
-                    let resp = ui.selectable_label(selected, mode.display_label());
+                    let resp = ui.selectable_label(selected, mode.display_label_for(model));
                     let clicked = resp.clicked();
                     if mode == PotMode::Custom {
                         resp.on_hover_text(
                             "Custom: hardware sends MIDI CCs directly on Port 1 (for synth MIDI Learn)",
+                        );
+                    } else if model.is_mk4() && mode == PotMode::Transport {
+                        resp.on_hover_text(
+                            "Transport: MK4 relative encoders (CC 85..=92, offset binary)",
                         );
                     }
                     if clicked && !selected {
                         self.state.active_pot_mode = mode;
                         if self.state.daemon_connected {
                             self.client.send(GuiToDaemon::SelectPotMode(mode));
+                        } else {
+                            self.state.refresh_offline_oled();
+                        }
+                    }
+                }
+
+                if model.has_faders() {
+                    ui.separator();
+                    ui.label(RichText::new("Fader Mode:").strong());
+                    for mode in FaderMode::ALL {
+                        let selected = self.state.active_fader_mode == mode;
+                        if ui
+                            .selectable_label(selected, mode.display_label())
+                            .clicked()
+                            && !selected
+                        {
+                            self.state.active_fader_mode = mode;
+                            if self.state.daemon_connected {
+                                self.client.send(GuiToDaemon::SelectFaderMode(mode));
+                            }
                         }
                     }
                 }
@@ -335,6 +402,7 @@ impl LkminiGuiApp {
     }
 
     fn show_hud_toolbar(&mut self, ui: &mut egui::Ui) {
+        let model = self.state.effective_device_model();
         ui.horizontal(|ui| {
             status_badge(
                 ui,
@@ -348,7 +416,7 @@ impl LkminiGuiApp {
             status_badge(
                 ui,
                 if self.state.device_connected {
-                    "MK3"
+                    model.short_badge()
                 } else {
                     "No HW"
                 },
@@ -357,10 +425,11 @@ impl LkminiGuiApp {
             ui.separator();
             ui.label(
                 RichText::new(format!(
-                    "{}  /  Bank: {}  /  Pots: {}",
+                    "{}  /  Bank: {}  /  {}: {}",
                     self.state.active_profile,
                     self.state.active_bank,
-                    self.state.active_pot_mode.display_label()
+                    if model.is_mk4() { "Enc" } else { "Pots" },
+                    self.state.active_pot_mode.display_label_for(model)
                 ))
                 .strong(),
             );
@@ -438,6 +507,11 @@ fn rename_bank_in_profile(state: &mut GuiState, old_name: &str, new_name: &str) 
         for pb in &mut profile.pot_banks {
             if pb.pad_bank.as_deref() == Some(old_name) {
                 pb.pad_bank = Some(new_name.to_string());
+            }
+        }
+        for fb in &mut profile.fader_banks {
+            if fb.pad_bank.as_deref() == Some(old_name) {
+                fb.pad_bank = Some(new_name.to_string());
             }
         }
         for entry in profile.buttons.values_mut() {

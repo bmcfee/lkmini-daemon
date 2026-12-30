@@ -1,8 +1,12 @@
-use lkmini_core::config::{ButtonAction, Config, PadAction, PotAction, ProfileConfig};
+use lkmini_core::config::{
+    ButtonAction, Config, FaderBankConfig, PadAction, PotAction, ProfileConfig,
+};
+use lkmini_core::device::DeviceModel;
 use lkmini_core::error::Result;
 use lkmini_core::ipc::{atomic_write_config, DaemonToGui, GuiToDaemon, PotTelemetry};
 use lkmini_core::protocol::{
-    midi_note_name, ControlButton, LedMode, LedTarget, PotMode, PAD_COUNT, POT_COUNT,
+    midi_note_name, ControlButton, FaderMode, LedMode, LedTarget, PotMode, FADER_COUNT, PAD_COUNT,
+    POT_COUNT,
 };
 use std::path::PathBuf;
 
@@ -13,6 +17,7 @@ use crate::client::{ClientEvent, IpcClient};
 pub enum SelectedControl {
     Pad(u8),
     Pot(u8),
+    Fader(u8),
     Button(ControlButton),
 }
 
@@ -21,17 +26,22 @@ pub struct GuiState {
     pub daemon_connected: bool,
     pub device_connected: bool,
     pub device_port_name: Option<String>,
+    pub device_model: DeviceModel,
+    pub offline_preview_model: DeviceModel,
     pub config_path: PathBuf,
     pub committed_config: Config,
     pub draft_config: Config,
     pub active_profile: String,
     pub active_bank: String,
     pub active_pot_mode: PotMode,
+    pub active_fader_mode: FaderMode,
     pub shift_held: bool,
     pub shift_inspect: bool,
     pub pad_leds: [(LedMode, u8); PAD_COUNT],
     pub pad_pressed: [bool; PAD_COUNT],
     pub pots: [PotTelemetry; POT_COUNT],
+    pub faders: [PotTelemetry; FADER_COUNT],
+    pub oled_lines: [String; 3],
     pub selected: SelectedControl,
     pub follow_hardware: bool,
     pub hud_mode: bool,
@@ -105,21 +115,32 @@ impl GuiState {
             },
         );
 
+        let offline_preview_model = config
+            .midi
+            .device_model
+            .explicit_model()
+            .unwrap_or(DeviceModel::MiniMk3);
+
         let mut state = Self {
             daemon_connected: false,
             device_connected: false,
             device_port_name: None,
+            device_model: offline_preview_model,
+            offline_preview_model,
             config_path,
             committed_config: config.clone(),
             draft_config: config,
             active_profile,
             active_bank,
             active_pot_mode,
+            active_fader_mode: FaderMode::Volume,
             shift_held: false,
             shift_inspect: false,
             pad_leds: [(LedMode::Solid, 0); PAD_COUNT],
             pad_pressed: [false; PAD_COUNT],
             pots: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
+            faders: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
+            oled_lines: [String::new(), String::new(), String::new()],
             selected: SelectedControl::Pad(0),
             follow_hardware: true,
             hud_mode,
@@ -133,7 +154,19 @@ impl GuiState {
             port_match_buf: None,
         };
         state.refresh_offline_leds();
+        state.refresh_offline_oled();
         state
+    }
+
+    /// Resolve which hardware model layout/capabilities the GUI should render.
+    pub fn effective_device_model(&self) -> DeviceModel {
+        if self.device_connected {
+            self.device_model
+        } else if let Some(explicit) = self.draft_config.midi.device_model.explicit_model() {
+            explicit
+        } else {
+            self.offline_preview_model
+        }
     }
 
     /// Returns `true` when `draft_config` differs from the last applied/saved `committed_config`.
@@ -153,6 +186,7 @@ impl GuiState {
         self.ensure_valid_selection();
         if !self.daemon_connected {
             self.refresh_offline_leds();
+            self.refresh_offline_oled();
         }
         self.status_banner = Some(("Reverted unsaved changes".to_string(), false));
     }
@@ -162,6 +196,7 @@ impl GuiState {
         atomic_write_config(&self.config_path, &self.draft_config)?;
         self.committed_config = self.draft_config.clone();
         self.refresh_offline_leds();
+        self.refresh_offline_oled();
         self.status_banner = Some((
             format!("Saved config to {}", self.config_path.display()),
             false,
@@ -232,6 +267,34 @@ impl GuiState {
         Some(profile.pot_banks.len() - 1)
     }
 
+    /// Find or create an exact `(fader_mode, pad_bank)` fader bank slot.
+    pub fn ensure_fader_bank_exact(
+        &mut self,
+        fader_mode: Option<FaderMode>,
+        pad_bank: Option<String>,
+        seed_from: Option<usize>,
+    ) -> Option<usize> {
+        let profile = self.active_profile_mut()?;
+        if let Some(existing) = profile
+            .fader_banks
+            .iter()
+            .position(|fb| fb.fader_mode == fader_mode && fb.pad_bank == pad_bank)
+        {
+            return Some(existing);
+        }
+        let (takeover, faders) = seed_from
+            .and_then(|idx| profile.fader_banks.get(idx))
+            .map(|src| (src.takeover, src.faders.clone()))
+            .unwrap_or_default();
+        profile.fader_banks.push(FaderBankConfig {
+            fader_mode,
+            pad_bank,
+            takeover,
+            faders,
+        });
+        Some(profile.fader_banks.len() - 1)
+    }
+
     /// Delete the active bank (when > 1 bank exists) and clean up dangling `BankSelect` / `pot_banks`.
     pub fn delete_active_bank(&mut self) {
         let doomed = self.active_bank.clone();
@@ -243,10 +306,13 @@ impl GuiState {
             if profile.default_bank.as_deref() == Some(doomed.as_str()) {
                 profile.default_bank = profile.banks.first().map(|b| b.name.clone());
             }
-            // Drop pot banks explicitly scoped to the deleted bank so they don't shadow general banks.
+            // Drop pot & fader banks explicitly scoped to the deleted bank so they don't shadow general banks.
             profile
                 .pot_banks
                 .retain(|pb| pb.pad_bank.as_deref() != Some(doomed.as_str()));
+            profile
+                .fader_banks
+                .retain(|fb| fb.pad_bank.as_deref() != Some(doomed.as_str()));
             // Remove dangling BankSelect pad & button actions targeting the deleted bank.
             for bank in &mut profile.banks {
                 bank.pads.retain(|p| {
@@ -259,6 +325,7 @@ impl GuiState {
         }
         self.ensure_valid_selection();
         self.refresh_offline_leds();
+        self.refresh_offline_oled();
     }
 
     /// Delete the active profile (when > 1 profile exists) and clean up dangling `ProfileSelect` refs.
@@ -283,6 +350,7 @@ impl GuiState {
         }
         self.ensure_valid_selection();
         self.refresh_offline_leds();
+        self.refresh_offline_oled();
     }
 
     /// Apply a `ClientEvent` received from the background IPC thread.
@@ -302,6 +370,7 @@ impl GuiState {
                 self.last_previewed = None;
                 self.simulated_pad_down = None;
                 self.refresh_offline_leds();
+                self.refresh_offline_oled();
                 self.status_banner = Some(("Daemon offline — editing locally".to_string(), false));
             }
             ClientEvent::Message(msg) => self.apply_daemon_message(*msg),
@@ -314,18 +383,23 @@ impl GuiState {
             DaemonToGui::FullState {
                 device_connected,
                 port_name,
+                device_model,
                 config,
                 active_profile,
                 active_bank,
                 active_pot_mode,
+                active_fader_mode,
                 shift_held,
                 pad_leds,
                 pad_pressed,
                 pots,
+                faders,
+                oled_lines,
             } => {
                 let was_dirty = self.is_dirty();
                 self.device_connected = device_connected;
                 self.device_port_name = port_name;
+                self.device_model = device_model;
                 self.committed_config = (*config).clone();
                 if !was_dirty {
                     self.draft_config = *config;
@@ -334,18 +408,23 @@ impl GuiState {
                     self.active_bank = active_bank;
                 }
                 self.active_pot_mode = active_pot_mode;
+                self.active_fader_mode = active_fader_mode;
                 self.shift_held = shift_held;
                 self.pad_leds = pad_leds;
                 self.pad_pressed = pad_pressed;
                 self.pots = pots;
+                self.faders = faders;
+                self.oled_lines = oled_lines;
                 self.ensure_valid_selection();
             }
             DaemonToGui::DeviceStatus {
                 connected,
                 port_name,
+                device_model,
             } => {
                 self.device_connected = connected;
                 self.device_port_name = port_name;
+                self.device_model = device_model;
                 if !connected {
                     self.shift_held = false;
                     self.pad_pressed = [false; PAD_COUNT];
@@ -387,6 +466,20 @@ impl GuiState {
                     }
                 }
             }
+            DaemonToGui::FaderUpdate(telemetry) => {
+                let idx = usize::from(telemetry.index);
+                if idx < FADER_COUNT {
+                    let hw_changed = self.faders[idx].hw_value != telemetry.hw_value
+                        && telemetry.hw_value.is_some();
+                    self.faders[idx] = telemetry;
+                    if hw_changed && self.follow_hardware {
+                        self.selected = SelectedControl::Fader(telemetry.index);
+                    }
+                }
+            }
+            DaemonToGui::OledUpdate { lines } => {
+                self.oled_lines = lines;
+            }
             DaemonToGui::LedUpdate {
                 target,
                 mode,
@@ -402,13 +495,18 @@ impl GuiState {
                 active_profile,
                 active_bank,
                 active_pot_mode,
+                active_fader_mode,
                 shift_held,
             } => {
                 self.active_profile = active_profile;
                 self.active_bank = active_bank;
                 self.active_pot_mode = active_pot_mode;
+                self.active_fader_mode = active_fader_mode;
                 self.shift_held = shift_held;
                 self.ensure_valid_selection();
+                if !self.daemon_connected {
+                    self.refresh_offline_oled();
+                }
             }
             DaemonToGui::ConfigApplied { ok, error } => {
                 if ok {
@@ -445,6 +543,23 @@ impl GuiState {
                 }
             }
         }
+        let model = self.effective_device_model();
+        if !model.supported_pot_modes().contains(&self.active_pot_mode) {
+            self.active_pot_mode = PotMode::Device;
+        }
+        if !model.has_faders() && matches!(self.selected, SelectedControl::Fader(_)) {
+            self.selected = SelectedControl::Pad(0);
+        }
+    }
+
+    /// Recompute the 3-line OLED status preview from current local state (used offline).
+    pub fn refresh_offline_oled(&mut self) {
+        let model = self.effective_device_model();
+        self.oled_lines = [
+            self.active_profile.clone(),
+            format!("Bank: {}", self.active_bank),
+            format!("Enc: {}", self.active_pot_mode.display_label_for(model)),
+        ];
     }
 
     pub fn active_profile_ref(&self) -> Option<&ProfileConfig> {
@@ -572,6 +687,40 @@ impl GuiState {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map_or_else(|| format!("Pot {}", pot + 1), ToString::to_string);
+        (title, sub)
+    }
+
+    /// Primary label and compact technical subtitle for fader `fader` (`0..=8`).
+    pub fn fader_labels(&self, fader: u8) -> (String, String) {
+        let default_title = if fader == 8 {
+            "Master".to_string()
+        } else {
+            format!("Fader {}", fader + 1)
+        };
+        let Some(profile) = self.draft_config.profiles.get(&self.active_profile) else {
+            return (default_title, "Unassigned".to_string());
+        };
+        let Some(fb_idx) = profile.resolve_fader_bank(self.active_fader_mode, &self.active_bank)
+        else {
+            return (default_title, "Unassigned".to_string());
+        };
+        let Some(entry) = profile.fader_banks[fb_idx]
+            .faders
+            .iter()
+            .find(|f| f.fader == fader)
+        else {
+            return (default_title, "Unassigned".to_string());
+        };
+
+        let sub = match &entry.action {
+            PotAction::Cc { channel, cc, .. } => format!("Ch{channel} CC{cc}"),
+            PotAction::Osc { address, .. } => short_osc_label(address),
+        };
+        let title = entry
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map_or(default_title, ToString::to_string);
         (title, sub)
     }
 
@@ -741,14 +890,18 @@ mod tests {
         st.apply_daemon_message(DaemonToGui::FullState {
             device_connected: true,
             port_name: None,
+            device_model: DeviceModel::MiniMk3,
             config: Box::new(Config::minimal_default()),
             active_profile: "default".to_string(),
             active_bank: "bank_1".to_string(),
             active_pot_mode: PotMode::Device,
+            active_fader_mode: FaderMode::Volume,
             shift_held: false,
             pad_leds: [(LedMode::Solid, 0); PAD_COUNT],
             pad_pressed: [false; PAD_COUNT],
             pots: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
+            faders: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
+            oled_lines: [String::new(), String::new(), String::new()],
         });
         assert_eq!(st.active_bank, "bank_2");
 
@@ -801,5 +954,62 @@ mod tests {
             Some("bank_1")
         );
         assert_eq!(profile.pot_banks[bank_idx].pots.len(), 1);
+    }
+
+    #[test]
+    fn mk4_model_selection_fader_telemetry_and_oled_state() {
+        let dir = std::env::temp_dir().join(format!("lkmini-gui-mk4-{}", std::process::id()));
+        let mut st = GuiState::new_offline(dir.join("missing.toml"), false);
+
+        // Offline preview switches to Mk4Full and updates OLED preview
+        st.offline_preview_model = DeviceModel::Mk4Full;
+        st.refresh_offline_oled();
+        assert_eq!(st.effective_device_model(), DeviceModel::Mk4Full);
+        assert_eq!(st.oled_lines[2], "Enc: Plugin");
+
+        // Create a fader bank and verify fader labels & FaderUpdate telemetry
+        st.active_profile_mut().unwrap().fader_banks.clear();
+        let fb_idx = st
+            .ensure_fader_bank_exact(Some(FaderMode::Volume), None, None)
+            .unwrap();
+        st.active_profile_mut().unwrap().fader_banks[fb_idx]
+            .faders
+            .push(lkmini_core::config::FaderEntry {
+                fader: 8,
+                label: Some("Main".to_string()),
+                action: PotAction::Osc {
+                    address: "/master/volume".to_string(),
+                    min: 0.0,
+                    max: 1.0,
+                    feedback_address: None,
+                },
+            });
+        assert_eq!(
+            st.fader_labels(8),
+            ("Main".to_string(), "master/volume".to_string())
+        );
+
+        st.apply_daemon_message(DaemonToGui::DeviceStatus {
+            connected: true,
+            port_name: Some("Launchkey MK4 49 DAW".to_string()),
+            device_model: DeviceModel::Mk4Full,
+        });
+        st.apply_daemon_message(DaemonToGui::FaderUpdate(PotTelemetry {
+            index: 8,
+            hw_value: Some(110),
+            target_value: Some(0.86),
+            caught: true,
+        }));
+        assert_eq!(st.faders[8].hw_value, Some(110));
+        assert_eq!(st.selected, SelectedControl::Fader(8));
+
+        st.apply_daemon_message(DaemonToGui::OledUpdate {
+            lines: [
+                "reaper".to_string(),
+                "Bank: mixer".to_string(),
+                "Enc: Sends".to_string(),
+            ],
+        });
+        assert_eq!(st.oled_lines[1], "Bank: mixer");
     }
 }

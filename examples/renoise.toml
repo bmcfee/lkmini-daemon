@@ -7,7 +7,7 @@
 #   - Port: 8000 (matches osc.target_addr)
 #
 # MIDI routing in Renoise:
-#   - Enable "Launchkey Mini MK3 MIDI" (Port 1) as Master Keyboard for notes/pitch/mod/arp.
+#   - Enable "Launchkey ... MIDI" (Port 1) as Master Keyboard for notes/pitch/mod/arp.
 #   - Enable "lkmini-daemon Out" as an additional MIDI input for low-latency pad triggering
 #     (drum kits, sample slices, MIDI-mapped macros).
 #   - Optional: Enable MIDI Clock Out to "lkmini-daemon Clock/In" to sync flashing pad LEDs.
@@ -15,7 +15,7 @@
 default_profile = "renoise"
 
 [midi]
-hardware_port_match = ["Launchkey Mini MK3", "DAW"]
+hardware_port_match = ["Launchkey", "DAW"]
 virtual_out_name = "lkmini-daemon Out"
 virtual_in_name = "lkmini-daemon Clock/In"
 poll_interval_ms = 1000
@@ -92,6 +92,45 @@ label = "Block Fwd"
 type = "osc"
 address = "/renoise/transport/loop/block_move_forwards"
 mode = "momentary"
+
+# Additional Launchkey MK4 transport/workflow/navigation buttons (ignored on MK3)
+[profiles.renoise.buttons.stop]
+label = "Stop"
+type = "osc"
+address = "/renoise/transport/stop"
+mode = "momentary"
+color_idle = "dim_white"
+color_active = "amber"
+
+[profiles.renoise.buttons.loop]
+label = "Pat Loop"
+type = "osc"
+address = "/renoise/transport/loop/pattern"
+args = [true]
+off_args = [false]
+mode = "toggle"
+feedback_address = "/renoise/transport/loop/pattern"
+color_idle = "dim_white"
+color_active = "purple"
+
+[profiles.renoise.buttons.metronome]
+label = "Click"
+type = "osc"
+address = "/renoise/transport/record/metronome"
+args = [true]
+off_args = [false]
+mode = "toggle"
+feedback_address = "/renoise/transport/record/metronome"
+color_idle = "dim_white"
+color_active = "green"
+
+[profiles.renoise.buttons.pad_up]
+label = "Prev Bank"
+type = "prev_bank"
+
+[profiles.renoise.buttons.pad_down]
+label = "Next Bank"
+type = "next_bank"
 
 # --- Bank 1: Low-Latency Instrument / Sample Slice Triggering (MIDI Ch 1) -----
 [[profiles.renoise.banks]]
@@ -600,3 +639,64 @@ label = "Pan 8"
 type = "osc"
 address = "/renoise/song/track/8/prefx_panning"
 feedback_address = "/renoise/song/track/8/prefx_panning"
+
+# --- Fader Bank (Launchkey MK4 49/61/88 Volume mode) --------------------------
+
+[[profiles.renoise.fader_banks]]
+fader_mode = "volume"
+
+[[profiles.renoise.fader_banks.faders]]
+fader = 0
+label = "Vol 1"
+type = "osc"
+address = "/renoise/song/track/1/prefx_volume"
+feedback_address = "/renoise/song/track/1/prefx_volume"
+
+[[profiles.renoise.fader_banks.faders]]
+fader = 1
+label = "Vol 2"
+type = "osc"
+address = "/renoise/song/track/2/prefx_volume"
+feedback_address = "/renoise/song/track/2/prefx_volume"
+
+[[profiles.renoise.fader_banks.faders]]
+fader = 2
+label = "Vol 3"
+type = "osc"
+address = "/renoise/song/track/3/prefx_volume"
+feedback_address = "/renoise/song/track/3/prefx_volume"
+
+[[profiles.renoise.fader_banks.faders]]
+fader = 3
+label = "Vol 4"
+type = "osc"
+address = "/renoise/song/track/4/prefx_volume"
+feedback_address = "/renoise/song/track/4/prefx_volume"
+
+[[profiles.renoise.fader_banks.faders]]
+fader = 4
+label = "Vol 5"
+type = "osc"
+address = "/renoise/song/track/5/prefx_volume"
+feedback_address = "/renoise/song/track/5/prefx_volume"
+
+[[profiles.renoise.fader_banks.faders]]
+fader = 5
+label = "Vol 6"
+type = "osc"
+address = "/renoise/song/track/6/prefx_volume"
+feedback_address = "/renoise/song/track/6/prefx_volume"
+
+[[profiles.renoise.fader_banks.faders]]
+fader = 6
+label = "Vol 7"
+type = "osc"
+address = "/renoise/song/track/7/prefx_volume"
+feedback_address = "/renoise/song/track/7/prefx_volume"
+
+[[profiles.renoise.fader_banks.faders]]
+fader = 7
+label = "Vol 8"
+type = "osc"
+address = "/renoise/song/track/8/prefx_volume"
+feedback_address = "/renoise/song/track/8/prefx_volume"

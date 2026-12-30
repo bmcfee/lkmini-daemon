@@ -170,25 +170,25 @@ impl PotState {
     }
 }
 
-/// Manages soft-takeover states across multiple pot banks while tracking the latest
-/// physical position of each of the 8 hardware pots.
+/// Manages soft-takeover states across multiple pot/fader banks while tracking the latest
+/// physical position of each hardware control (`N = 8` for pots/encoders, `N = 9` for faders).
 #[derive(Debug, Clone)]
-pub struct SoftTakeoverEngine<K: Eq + Hash> {
+pub struct SoftTakeoverEngine<K: Eq + Hash, const N: usize = POT_COUNT> {
     states: HashMap<(K, u8), PotState>,
-    physical_hw: [Option<u8>; POT_COUNT],
+    physical_hw: [Option<u8>; N],
 }
 
-impl<K: Eq + Hash> Default for SoftTakeoverEngine<K> {
+impl<K: Eq + Hash, const N: usize> Default for SoftTakeoverEngine<K, N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K: Eq + Hash> SoftTakeoverEngine<K> {
+impl<K: Eq + Hash, const N: usize> SoftTakeoverEngine<K, N> {
     pub fn new() -> Self {
         Self {
             states: HashMap::new(),
-            physical_hw: [None; POT_COUNT],
+            physical_hw: [None; N],
         }
     }
 
@@ -222,18 +222,46 @@ impl<K: Eq + Hash> SoftTakeoverEngine<K> {
         state.last_hw_value = phys;
     }
 
-    /// Notify the engine that the active pot mode or pad bank has changed.
-    /// Marks every pot in `new_bank` as uncaught and syncs its `last_hw_value` to the
-    /// current physical knob positions so stale bank positions never trigger false crossings.
+    /// Notify the engine that the active pot/fader mode or pad bank has changed.
+    /// Marks every control in `new_bank` as uncaught and syncs its `last_hw_value` to the
+    /// current physical positions so stale bank positions never trigger false crossings.
     pub fn on_bank_switch(&mut self, new_bank: &K)
     where
         K: Clone,
     {
-        for pot in 0..POT_COUNT as u8 {
-            if let Some(state) = self.states.get_mut(&(new_bank.clone(), pot)) {
-                state.decouple(self.physical_hw[usize::from(pot)]);
+        for idx in 0..N as u8 {
+            if let Some(state) = self.states.get_mut(&(new_bank.clone(), idx)) {
+                state.decouple(self.physical_hw[usize::from(idx)]);
             }
         }
+    }
+
+    /// Synchronize an endless encoder directly to an external DAW target (caught = true).
+    pub fn sync_external_caught(&mut self, bank: K, idx: u8, target: f32) {
+        let clamped = target.clamp(0.0, 1.0);
+        let hw = (clamped * 127.0).round().clamp(0.0, 127.0) as u8;
+        if let Some(slot) = self.physical_hw.get_mut(usize::from(idx)) {
+            *slot = Some(hw);
+        }
+        let state = self.states.entry((bank, idx)).or_default();
+        state.target_value = Some(clamped);
+        state.last_hw_value = Some(hw);
+        state.caught = true;
+    }
+
+    /// Apply a relative encoder delta (e.g. MK4 Transport mode) and return the new normalized value.
+    pub fn apply_relative_delta(&mut self, bank: K, idx: u8, delta: i8, step: f32) -> f32 {
+        let state = self.states.entry((bank, idx)).or_default();
+        let curr = state.target_value.unwrap_or(0.5);
+        let next = (curr + f32::from(delta) * step).clamp(0.0, 1.0);
+        let hw = (next * 127.0).round().clamp(0.0, 127.0) as u8;
+        state.target_value = Some(next);
+        state.last_hw_value = Some(hw);
+        state.caught = true;
+        if let Some(slot) = self.physical_hw.get_mut(usize::from(idx)) {
+            *slot = Some(hw);
+        }
+        next
     }
 
     /// Clear all per-bank states (e.g., on config hot-reload) while retaining `physical_hw`.
@@ -383,5 +411,37 @@ mod tests {
         let top = pot.process(127, TakeoverMode::Scale).unwrap();
         assert!((top - 1.0).abs() < 1e-5);
         assert!(pot.caught);
+    }
+
+    #[test]
+    fn relative_delta_and_external_caught_sync() {
+        let mut engine: SoftTakeoverEngine<&str> = SoftTakeoverEngine::new();
+        // Starts at 0.5 default when unset
+        let v1 = engine.apply_relative_delta("tr", 0, 2, 0.05);
+        assert!((v1 - 0.6).abs() < 1e-5);
+        assert!(engine.state(&"tr", 0).unwrap().caught);
+
+        // Clamps at 1.0 and 0.0
+        let v2 = engine.apply_relative_delta("tr", 0, 20, 0.05);
+        assert!((v2 - 1.0).abs() < 1e-5);
+        let v3 = engine.apply_relative_delta("tr", 0, -40, 0.05);
+        assert!((v3 - 0.0).abs() < 1e-5);
+
+        // External caught sync sets both physical_hw and target_value
+        engine.sync_external_caught("pl", 3, 0.5);
+        let st = engine.state(&"pl", 3).unwrap();
+        assert!(st.caught);
+        assert_eq!(st.last_hw_value, Some(64));
+        assert_eq!(engine.physical_hw(3), Some(64));
+    }
+
+    #[test]
+    fn nine_fader_engine_handles_master_fader() {
+        let mut faders: SoftTakeoverEngine<&str, 9> = SoftTakeoverEngine::new();
+        faders.update_target("vol", 8, 0.8);
+        assert_eq!(faders.process_hw("vol", 8, 20, TakeoverMode::Pickup), None);
+        let out = faders.process_hw("vol", 8, 105, TakeoverMode::Pickup);
+        assert!(out.is_some());
+        assert!(faders.state(&"vol", 8).unwrap().caught);
     }
 }

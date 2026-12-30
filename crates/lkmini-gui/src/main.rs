@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
-/// Visual editor and live HUD for `lkmini-daemon` (Novation Launchkey Mini MK3).
+/// Visual editor and live HUD for `lkmini-daemon` (Novation Launchkey Mini MK3 & Launchkey MK4).
 #[derive(Debug, Parser)]
 #[command(name = "lkmini-gui", version, about)]
 struct Cli {
@@ -44,7 +44,7 @@ fn main() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("lkmini-gui")
-            .with_title("lkmini-gui — Launchkey Mini MK3")
+            .with_title("lkmini-gui — Novation Launchkey")
             .with_inner_size(initial_size)
             .with_min_inner_size([680.0, 300.0]),
         ..Default::default()

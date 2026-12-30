@@ -3,13 +3,19 @@ use lkmini_core::config::{
     ButtonAction, Config, OscArgValue, PadAction, PotAction, ProfileConfig, TriggerMode,
     VelocityMode,
 };
+use lkmini_core::device::{DeviceModel, DeviceModelSetting, UNIVERSAL_DEVICE_INQUIRY};
 use lkmini_core::error::Result;
 use lkmini_core::ipc::{atomic_write_config, DaemonToGui, GuiToDaemon, PotTelemetry};
+use lkmini_core::oled::{
+    OledCache, OLED_CONFIG_THREE_LINE, OLED_TARGET_ENCODER_START, OLED_TARGET_FADER_START,
+    OLED_TARGET_STATIC,
+};
 use lkmini_core::protocol::{
-    decode_daw_message, encode_led_target, encode_pad_layout, encode_pot_mode, is_realtime_clock,
-    note_to_session_pad, ButtonMap, ControlButton, DawMessage, LedCache, LedMode, LedState,
-    LedTarget, PadLayout, PotMode, DAW_MODE_ENTER, DAW_MODE_EXIT, MAX_CHORD_NOTES, PAD_COUNT,
-    POT_COUNT,
+    decode_daw_message_for_model, encode_fader_mode, encode_led_target_for_map,
+    encode_pad_layout_for_model, encode_pot_mode_for_model, encode_pot_value_feedback,
+    is_realtime_clock, note_to_session_pad, ButtonMap, ControlButton, DawMessage, FaderMode,
+    LedCache, LedMode, LedState, LedTarget, PadLayout, PotMode, DAW_MODE_ENTER, DAW_MODE_EXIT,
+    FADER_COUNT, MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
 };
 use rosc::{OscMessage, OscType};
 use std::collections::BTreeMap;
@@ -73,15 +79,20 @@ impl ActivePadNotes {
 /// Central single-threaded MIDI/OSC/IPC routing state machine.
 pub struct Router {
     config: Config,
+    device_model: DeviceModel,
     profile_names: Vec<String>,
     active_profile_idx: usize,
     active_bank_idx: usize,
     active_pot_mode: PotMode,
     active_pot_bank_idx: Option<usize>,
+    active_fader_mode: FaderMode,
+    active_fader_bank_idx: Option<usize>,
     shift_held: bool,
     button_map: ButtonMap,
     led_cache: LedCache,
-    takeover: SoftTakeoverEngine<(usize, usize)>,
+    oled_cache: OledCache,
+    takeover: SoftTakeoverEngine<(usize, usize), POT_COUNT>,
+    fader_takeover: SoftTakeoverEngine<(usize, usize), FADER_COUNT>,
     pad_toggles: Vec<Vec<[bool; PAD_COUNT]>>,
     pad_pressed: [bool; PAD_COUNT],
     active_pad_notes: [ActivePadNotes; PAD_COUNT],
@@ -104,7 +115,12 @@ impl Router {
                 ))
             })?;
 
-        let button_map = config.build_button_map();
+        let device_model = config
+            .midi
+            .device_model
+            .explicit_model()
+            .unwrap_or(DeviceModel::MiniMk3);
+        let button_map = config.build_button_map_for_model(device_model);
         let pad_toggles: Vec<Vec<[bool; PAD_COUNT]>> = profile_names
             .iter()
             .map(|name| {
@@ -116,21 +132,31 @@ impl Router {
 
         let profile = &config.profiles[&profile_names[active_profile_idx]];
         let active_bank_idx = profile.initial_bank_index();
-        let active_pot_mode = profile.default_pot_mode;
+        let mut active_pot_mode = profile.default_pot_mode;
+        if encode_pot_mode_for_model(device_model, active_pot_mode).is_none() {
+            active_pot_mode = PotMode::Device;
+        }
         let bank_name = &profile.banks[active_bank_idx].name;
         let active_pot_bank_idx = profile.resolve_pot_bank(active_pot_mode, bank_name);
+        let active_fader_mode = FaderMode::Volume;
+        let active_fader_bank_idx = profile.resolve_fader_bank(active_fader_mode, bank_name);
 
         let mut router = Self {
             config,
+            device_model,
             profile_names,
             active_profile_idx,
             active_bank_idx,
             active_pot_mode,
             active_pot_bank_idx,
+            active_fader_mode,
+            active_fader_bank_idx,
             shift_held: false,
             button_map,
             led_cache: LedCache::new(),
+            oled_cache: OledCache::new(),
             takeover: SoftTakeoverEngine::new(),
+            fader_takeover: SoftTakeoverEngine::new(),
             pad_toggles,
             pad_pressed: [false; PAD_COUNT],
             active_pad_notes: [ActivePadNotes::default(); PAD_COUNT],
@@ -141,6 +167,7 @@ impl Router {
             config_path: None,
         };
         router.sync_led_cache_for_active_view();
+        router.sync_oled_preview_only();
         Ok(router)
     }
 
@@ -161,6 +188,14 @@ impl Router {
 
     pub fn active_pot_mode(&self) -> PotMode {
         self.active_pot_mode
+    }
+
+    pub fn active_fader_mode(&self) -> FaderMode {
+        self.active_fader_mode
+    }
+
+    pub fn device_model(&self) -> DeviceModel {
+        self.device_model
     }
 
     pub fn led_cache(&self) -> &LedCache {
@@ -191,19 +226,47 @@ impl Router {
         }
     }
 
+    fn fader_telemetry(&self, fader: u8) -> PotTelemetry {
+        let hw_value = self.fader_takeover.physical_hw(fader);
+        if let Some(fb_idx) = self.active_fader_bank_idx {
+            if let Some(st) = self
+                .fader_takeover
+                .state(&(self.active_profile_idx, fb_idx), fader)
+            {
+                return PotTelemetry {
+                    index: fader,
+                    hw_value: hw_value.or(st.last_hw_value),
+                    target_value: st.target_value,
+                    caught: st.caught,
+                };
+            }
+        }
+        PotTelemetry {
+            index: fader,
+            hw_value,
+            target_value: None,
+            caught: true,
+        }
+    }
+
     pub fn build_full_state(&self) -> DaemonToGui {
         let pots = std::array::from_fn(|i| self.pot_telemetry(i as u8));
+        let faders = std::array::from_fn(|i| self.fader_telemetry(i as u8));
         DaemonToGui::FullState {
             device_connected: self.connected,
             port_name: self.device_port_name.clone(),
+            device_model: self.device_model,
             config: Box::new(self.config.clone()),
             active_profile: self.active_profile_name().to_string(),
             active_bank: self.active_bank_name().to_string(),
             active_pot_mode: self.active_pot_mode,
+            active_fader_mode: self.active_fader_mode,
             shift_held: self.shift_held,
             pad_leds: self.led_cache.pad_snapshot(),
             pad_pressed: self.pad_pressed,
             pots,
+            faders,
+            oled_lines: self.oled_cache.static_lines(),
         }
     }
 
@@ -218,6 +281,7 @@ impl Router {
             active_profile: self.active_profile_name().to_string(),
             active_bank: self.active_bank_name().to_string(),
             active_pot_mode: self.active_pot_mode,
+            active_fader_mode: self.active_fader_mode,
             shift_held: self.shift_held,
         });
     }
@@ -242,11 +306,24 @@ impl Router {
             Event::DeviceConnected { port_name } => {
                 self.connected = true;
                 self.device_port_name.clone_from(&port_name);
+                let detected = self
+                    .config
+                    .midi
+                    .device_model
+                    .explicit_model()
+                    .or_else(|| port_name.as_deref().and_then(DeviceModel::from_port_name))
+                    .unwrap_or(DeviceModel::MiniMk3);
+                self.device_model = detected;
+                self.button_map = self.config.build_button_map_for_model(self.device_model);
+                self.led_cache.clear();
+                self.oled_cache = OledCache::new();
                 self.initialize_hardware(midi);
                 self.emit_ipc(&DaemonToGui::DeviceStatus {
                     connected: true,
                     port_name,
+                    device_model: self.device_model,
                 });
+                self.emit_ipc(&self.build_full_state());
             }
             Event::DeviceDisconnected => {
                 self.connected = false;
@@ -256,6 +333,7 @@ impl Router {
                 self.emit_ipc(&DaemonToGui::DeviceStatus {
                     connected: false,
                     port_name: None,
+                    device_model: self.device_model,
                 });
             }
             Event::HardwareMidi(bytes) => {
@@ -274,6 +352,11 @@ impl Router {
                 info!("router shutting down");
                 self.release_all_active_notes(midi);
                 if self.connected {
+                    if self.device_model.has_oled() && self.config.midi.oled_enabled {
+                        for frame in self.oled_cache.clear_all(self.device_model) {
+                            let _ = midi.send_hardware(&frame);
+                        }
+                    }
                     let _ = midi.send_hardware(&DAW_MODE_EXIT);
                     self.connected = false;
                 }
@@ -338,12 +421,32 @@ impl Router {
                 }
             }
             GuiToDaemon::SelectPotMode(mode) => {
-                if mode != self.active_pot_mode {
+                if mode != self.active_pot_mode
+                    && encode_pot_mode_for_model(self.device_model, mode).is_some()
+                {
                     self.active_pot_mode = mode;
                     if self.connected {
-                        let _ = midi.send_hardware(&encode_pot_mode(mode));
+                        if let Some(bytes) = encode_pot_mode_for_model(self.device_model, mode) {
+                            let _ = midi.send_hardware(&bytes);
+                        }
                     }
                     self.refresh_active_pot_bank();
+                    if self.device_model.has_endless_encoders() {
+                        self.sync_mk4_encoder_positions(midi);
+                    }
+                    self.sync_oled_all(midi);
+                    self.emit_mode_changed();
+                    self.emit_ipc(&self.build_full_state());
+                }
+            }
+            GuiToDaemon::SelectFaderMode(mode) => {
+                if mode != self.active_fader_mode {
+                    self.active_fader_mode = mode;
+                    if self.connected && self.device_model.has_faders() {
+                        let _ = midi.send_hardware(&encode_fader_mode(mode));
+                    }
+                    self.refresh_active_fader_bank();
+                    self.sync_oled_all(midi);
                     self.emit_mode_changed();
                     self.emit_ipc(&self.build_full_state());
                 }
@@ -354,7 +457,9 @@ impl Router {
                 color,
             } => {
                 if self.connected {
-                    if let Some(bytes) = encode_led_target(target, mode, color) {
+                    if let Some(bytes) =
+                        encode_led_target_for_map(target, mode, color, &self.button_map)
+                    {
                         let _ = midi.send_hardware(&bytes);
                     }
                 }
@@ -449,38 +554,76 @@ impl Router {
             })
             .collect();
 
-        self.button_map = new_config.build_button_map();
+        let prev_model = self.device_model;
+        if let Some(explicit) = new_config.midi.device_model.explicit_model() {
+            self.device_model = explicit;
+        }
+        if self.device_model != prev_model {
+            self.led_cache.clear();
+        }
+        self.button_map = new_config.build_button_map_for_model(self.device_model);
         self.config = new_config;
         self.profile_names = new_profile_names;
         self.active_profile_idx = next_profile_idx;
         self.active_bank_idx = next_bank_idx;
+        if encode_pot_mode_for_model(self.device_model, self.active_pot_mode).is_none() {
+            self.active_pot_mode = PotMode::Device;
+        }
         self.pad_toggles = new_pad_toggles;
         self.button_toggles = new_button_toggles;
         self.takeover.clear_banks();
+        self.fader_takeover.clear_banks();
         let bank_name = self.active_bank_name().to_string();
         self.active_pot_bank_idx = self
             .active_profile()
             .resolve_pot_bank(self.active_pot_mode, &bank_name);
+        self.active_fader_bank_idx = self
+            .active_profile()
+            .resolve_fader_bank(self.active_fader_mode, &bank_name);
 
         self.repaint_leds_diff(midi);
+        if self.device_model.has_endless_encoders() {
+            self.sync_mk4_encoder_positions(midi);
+        }
+        self.sync_oled_all(midi);
         Ok(())
     }
 
     fn initialize_hardware(&mut self, midi: &mut dyn MidiSink) {
+        if encode_pot_mode_for_model(self.device_model, self.active_pot_mode).is_none() {
+            self.active_pot_mode = PotMode::Device;
+            self.refresh_active_pot_bank();
+        }
         info!(
+            model = %self.device_model,
             profile = %self.active_profile_name(),
             bank = %self.active_bank_name(),
             pot_mode = %self.active_pot_mode,
-            "initializing Launchkey Mini MK3 DAW mode"
+            "initializing Launchkey DAW mode"
         );
         let _ = midi.send_hardware(&DAW_MODE_ENTER);
-        let _ = midi.send_hardware(&encode_pad_layout(PadLayout::Session));
-        let _ = midi.send_hardware(&encode_pot_mode(self.active_pot_mode));
+        let _ = midi.send_hardware(&encode_pad_layout_for_model(
+            self.device_model,
+            PadLayout::Session,
+        ));
+        if let Some(bytes) = encode_pot_mode_for_model(self.device_model, self.active_pot_mode) {
+            let _ = midi.send_hardware(&bytes);
+        }
+        if self.device_model.has_faders() {
+            let _ = midi.send_hardware(&encode_fader_mode(self.active_fader_mode));
+        }
+        if self.config.midi.device_model == DeviceModelSetting::Auto {
+            let _ = midi.send_hardware(&UNIVERSAL_DEVICE_INQUIRY);
+        }
 
         self.sync_led_cache_for_active_view();
         self.led_cache.for_each_flush(|msg| {
             let _ = midi.send_hardware(&msg);
         });
+        if self.device_model.has_endless_encoders() {
+            self.sync_mk4_encoder_positions(midi);
+        }
+        self.sync_oled_all(midi);
     }
 
     fn handle_hardware_midi(
@@ -489,7 +632,50 @@ impl Router {
         midi: &mut dyn MidiSink,
         osc: &mut dyn OscSink,
     ) {
-        match decode_daw_message(bytes, &self.button_map) {
+        match decode_daw_message_for_model(self.device_model, bytes, &self.button_map) {
+            DawMessage::DeviceInquiryReply(detected) => {
+                if self.config.midi.device_model == DeviceModelSetting::Auto
+                    && detected != self.device_model
+                {
+                    info!(
+                        from = %self.device_model,
+                        to = %detected,
+                        "detected Launchkey hardware model via Device Inquiry"
+                    );
+                    self.device_model = detected;
+                    self.button_map = self.config.build_button_map_for_model(detected);
+                    self.led_cache.clear();
+                    self.oled_cache = OledCache::new();
+                    if encode_pot_mode_for_model(detected, self.active_pot_mode).is_none() {
+                        self.active_pot_mode = PotMode::Device;
+                        self.refresh_active_pot_bank();
+                    }
+                    let _ = midi
+                        .send_hardware(&encode_pad_layout_for_model(detected, PadLayout::Session));
+                    if let Some(pot_bytes) =
+                        encode_pot_mode_for_model(detected, self.active_pot_mode)
+                    {
+                        let _ = midi.send_hardware(&pot_bytes);
+                    }
+                    if detected.has_faders() {
+                        let _ = midi.send_hardware(&encode_fader_mode(self.active_fader_mode));
+                    }
+                    self.sync_led_cache_for_active_view();
+                    self.led_cache.for_each_flush(|msg| {
+                        let _ = midi.send_hardware(&msg);
+                    });
+                    if detected.has_endless_encoders() {
+                        self.sync_mk4_encoder_positions(midi);
+                    }
+                    self.sync_oled_all(midi);
+                    self.emit_ipc(&DaemonToGui::DeviceStatus {
+                        connected: true,
+                        port_name: self.device_port_name.clone(),
+                        device_model: detected,
+                    });
+                    self.emit_ipc(&self.build_full_state());
+                }
+            }
             DawMessage::PadNoteOn { pad, velocity } => {
                 self.handle_pad_press(pad, velocity, midi, osc);
             }
@@ -499,8 +685,17 @@ impl Router {
             DawMessage::PotChange { pot, value } => {
                 self.handle_pot_change(pot, value, midi, osc);
             }
+            DawMessage::PotRelative { pot, delta } => {
+                self.handle_pot_relative(pot, delta, midi, osc);
+            }
+            DawMessage::FaderChange { fader, value } => {
+                self.handle_fader_change(fader, value, midi, osc);
+            }
             DawMessage::PotModeChanged(mode) => {
-                self.handle_pot_mode_change(mode);
+                self.handle_pot_mode_change(mode, midi);
+            }
+            DawMessage::FaderModeChanged(mode) => {
+                self.handle_fader_mode_change(mode, midi);
             }
             DawMessage::PadLayoutChanged(layout) => {
                 debug!(?layout, "hardware reported pad layout change");
@@ -803,6 +998,7 @@ impl Router {
             self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
             return;
         };
+        let action = entry.action.clone();
 
         let output = self
             .takeover
@@ -810,32 +1006,8 @@ impl Router {
         let telemetry = self.pot_telemetry(pot);
 
         if let Some(norm) = output {
-            match &entry.action {
-                PotAction::Cc {
-                    channel,
-                    cc,
-                    min,
-                    max,
-                } => {
-                    let min_f = f32::from(*min);
-                    let max_f = f32::from(*max);
-                    let scaled = (min_f + norm * (max_f - min_f)).round().clamp(0.0, 127.0) as u8;
-                    let msg = [0xB0 | (channel - 1), *cc, scaled];
-                    let _ = midi.send_virtual(&msg);
-                }
-                PotAction::Osc {
-                    address, min, max, ..
-                } => {
-                    let scaled = min + norm * (max - min);
-                    let osc_msg = OscMessage {
-                        addr: address.clone(),
-                        args: vec![OscType::Float(scaled)],
-                    };
-                    if let Err(err) = osc.send_osc(osc_msg) {
-                        warn!(error = %err, "failed to send pot OSC message");
-                    }
-                }
-            }
+            emit_continuous_action(&action, norm, midi, osc);
+            self.sync_single_encoder_oled(pot, midi);
         } else {
             trace!(pot, value, "pot output suppressed by soft takeover");
         }
@@ -843,16 +1015,103 @@ impl Router {
         self.emit_ipc(&DaemonToGui::PotUpdate(telemetry));
     }
 
-    fn handle_pot_mode_change(&mut self, mode: PotMode) {
+    fn handle_pot_relative(
+        &mut self,
+        pot: u8,
+        delta: i8,
+        midi: &mut dyn MidiSink,
+        osc: &mut dyn OscSink,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let Some(pb_idx) = self.active_pot_bank_idx else {
+            return;
+        };
+        let profile_idx = self.active_profile_idx;
+        let profile = &self.config.profiles[&self.profile_names[profile_idx]];
+        let Some(entry) = profile.pot_banks[pb_idx].pots.iter().find(|p| p.pot == pot) else {
+            return;
+        };
+        let action = entry.action.clone();
+        let norm = self.takeover.apply_relative_delta(
+            (profile_idx, pb_idx),
+            pot,
+            delta,
+            self.config.midi.relative_step_size,
+        );
+        emit_continuous_action(&action, norm, midi, osc);
+        self.sync_single_encoder_oled(pot, midi);
+        self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
+    }
+
+    fn handle_fader_change(
+        &mut self,
+        fader: u8,
+        value: u8,
+        midi: &mut dyn MidiSink,
+        osc: &mut dyn OscSink,
+    ) {
+        let Some(fb_idx) = self.active_fader_bank_idx else {
+            self.fader_takeover.record_physical_hw(fader, value);
+            self.emit_ipc(&DaemonToGui::FaderUpdate(self.fader_telemetry(fader)));
+            return;
+        };
+        let profile_idx = self.active_profile_idx;
+        let profile = &self.config.profiles[&self.profile_names[profile_idx]];
+        let fader_bank = &profile.fader_banks[fb_idx];
+        let mode = fader_bank.takeover.unwrap_or(self.config.takeover.mode);
+
+        let Some(entry) = fader_bank.faders.iter().find(|f| f.fader == fader) else {
+            self.fader_takeover.record_physical_hw(fader, value);
+            self.emit_ipc(&DaemonToGui::FaderUpdate(self.fader_telemetry(fader)));
+            return;
+        };
+        let action = entry.action.clone();
+
+        let output = self
+            .fader_takeover
+            .process_hw((profile_idx, fb_idx), fader, value, mode);
+        let telemetry = self.fader_telemetry(fader);
+
+        if let Some(norm) = output {
+            emit_continuous_action(&action, norm, midi, osc);
+            self.sync_single_fader_oled(fader, midi);
+        } else {
+            trace!(fader, value, "fader output suppressed by soft takeover");
+        }
+
+        self.emit_ipc(&DaemonToGui::FaderUpdate(telemetry));
+    }
+
+    fn handle_pot_mode_change(&mut self, mode: PotMode, midi: &mut dyn MidiSink) {
         if mode == self.active_pot_mode {
             return;
         }
         debug!(from = %self.active_pot_mode, to = %mode, "pot mode changed");
         self.active_pot_mode = mode;
         self.refresh_active_pot_bank();
+        if self.device_model.has_endless_encoders() {
+            self.sync_mk4_encoder_positions(midi);
+        }
+        self.sync_oled_all(midi);
         self.emit_mode_changed();
         for pot in 0..POT_COUNT as u8 {
             self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
+        }
+    }
+
+    fn handle_fader_mode_change(&mut self, mode: FaderMode, midi: &mut dyn MidiSink) {
+        if mode == self.active_fader_mode {
+            return;
+        }
+        debug!(from = %self.active_fader_mode, to = %mode, "fader mode changed");
+        self.active_fader_mode = mode;
+        self.refresh_active_fader_bank();
+        self.sync_oled_all(midi);
+        self.emit_mode_changed();
+        for fader in 0..FADER_COUNT as u8 {
+            self.emit_ipc(&DaemonToGui::FaderUpdate(self.fader_telemetry(fader)));
         }
     }
 
@@ -1069,7 +1328,8 @@ impl Router {
                 let profile_idx = self.active_profile_idx;
                 let active_bank_idx = self.active_bank_idx;
                 let mut pad_led_updates: Vec<(u8, LedMode, u8)> = Vec::new();
-                let mut updated_active_pots: Vec<u8> = Vec::new();
+                let mut updated_active_pots: Vec<(u8, f32)> = Vec::new();
+                let mut updated_active_faders: Vec<u8> = Vec::new();
 
                 {
                     let profile = &self.config.profiles[&self.profile_names[profile_idx]];
@@ -1127,13 +1387,49 @@ impl Router {
                                     let norm = ((f32::from(d2) - f32::from(*min))
                                         / (f32::from(*max) - f32::from(*min)))
                                     .clamp(0.0, 1.0);
-                                    self.takeover.update_target(
-                                        (profile_idx, pb_idx),
-                                        entry.pot,
+                                    if self.device_model.has_endless_encoders()
+                                        && !self.active_pot_mode.is_mk4_relative()
+                                    {
+                                        self.takeover.sync_external_caught(
+                                            (profile_idx, pb_idx),
+                                            entry.pot,
+                                            norm,
+                                        );
+                                    } else {
+                                        self.takeover.update_target(
+                                            (profile_idx, pb_idx),
+                                            entry.pot,
+                                            norm,
+                                        );
+                                    }
+                                    if self.active_pot_bank_idx == Some(pb_idx) {
+                                        updated_active_pots.push((entry.pot, norm));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for (fb_idx, fb) in profile.fader_banks.iter().enumerate() {
+                        for entry in &fb.faders {
+                            if let PotAction::Cc {
+                                channel,
+                                cc,
+                                min,
+                                max,
+                            } = &entry.action
+                            {
+                                if *channel == ch1 && *cc == d1 && min != max {
+                                    let norm = ((f32::from(d2) - f32::from(*min))
+                                        / (f32::from(*max) - f32::from(*min)))
+                                    .clamp(0.0, 1.0);
+                                    self.fader_takeover.update_target(
+                                        (profile_idx, fb_idx),
+                                        entry.fader,
                                         norm,
                                     );
-                                    if self.active_pot_bank_idx == Some(pb_idx) {
-                                        updated_active_pots.push(entry.pot);
+                                    if self.active_fader_bank_idx == Some(fb_idx) {
+                                        updated_active_faders.push(entry.fader);
                                     }
                                 }
                             }
@@ -1144,8 +1440,22 @@ impl Router {
                 for (pad, mode, color) in pad_led_updates {
                     self.write_pad_led(pad, mode, color, midi);
                 }
-                for pot in updated_active_pots {
+                for (pot, norm) in updated_active_pots {
+                    if self.connected
+                        && self.device_model.has_endless_encoders()
+                        && !self.active_pot_mode.is_mk4_relative()
+                    {
+                        let hw = (norm.clamp(0.0, 1.0) * 127.0).round().clamp(0.0, 127.0) as u8;
+                        if let Some(bytes) = encode_pot_value_feedback(pot, hw) {
+                            let _ = midi.send_hardware(&bytes);
+                        }
+                    }
+                    self.sync_single_encoder_oled(pot, midi);
                     self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
+                }
+                for fader in updated_active_faders {
+                    self.sync_single_fader_oled(fader, midi);
+                    self.emit_ipc(&DaemonToGui::FaderUpdate(self.fader_telemetry(fader)));
                 }
             }
             _ => {}
@@ -1160,7 +1470,8 @@ impl Router {
         let active_bank_idx = self.active_bank_idx;
         let mut pad_led_updates: Vec<(u8, LedMode, u8)> = Vec::new();
         let mut btn_led_updates: Vec<(ControlButton, LedMode, u8)> = Vec::new();
-        let mut updated_active_pots: Vec<u8> = Vec::new();
+        let mut updated_active_pots: Vec<(u8, f32)> = Vec::new();
+        let mut updated_active_faders: Vec<u8> = Vec::new();
 
         {
             let profile = &self.config.profiles[&self.profile_names[profile_idx]];
@@ -1229,10 +1540,23 @@ impl Router {
                         {
                             if fb == &msg.addr && (max - min).abs() > f32::EPSILON {
                                 let norm = ((raw - min) / (max - min)).clamp(0.0, 1.0);
-                                self.takeover
-                                    .update_target((profile_idx, pb_idx), entry.pot, norm);
+                                if self.device_model.has_endless_encoders()
+                                    && !self.active_pot_mode.is_mk4_relative()
+                                {
+                                    self.takeover.sync_external_caught(
+                                        (profile_idx, pb_idx),
+                                        entry.pot,
+                                        norm,
+                                    );
+                                } else {
+                                    self.takeover.update_target(
+                                        (profile_idx, pb_idx),
+                                        entry.pot,
+                                        norm,
+                                    );
+                                }
                                 if self.active_pot_bank_idx == Some(pb_idx) {
-                                    updated_active_pots.push(entry.pot);
+                                    updated_active_pots.push((entry.pot, norm));
                                 }
                                 trace!(
                                     addr = %msg.addr,
@@ -1240,6 +1564,30 @@ impl Router {
                                     norm,
                                     "updated soft-takeover target from OSC feedback"
                                 );
+                            }
+                        }
+                    }
+                }
+
+                for (fb_idx, fb_bank) in profile.fader_banks.iter().enumerate() {
+                    for entry in &fb_bank.faders {
+                        if let PotAction::Osc {
+                            min,
+                            max,
+                            feedback_address: Some(fb),
+                            ..
+                        } = &entry.action
+                        {
+                            if fb == &msg.addr && (max - min).abs() > f32::EPSILON {
+                                let norm = ((raw - min) / (max - min)).clamp(0.0, 1.0);
+                                self.fader_takeover.update_target(
+                                    (profile_idx, fb_idx),
+                                    entry.fader,
+                                    norm,
+                                );
+                                if self.active_fader_bank_idx == Some(fb_idx) {
+                                    updated_active_faders.push(entry.fader);
+                                }
                             }
                         }
                     }
@@ -1253,8 +1601,22 @@ impl Router {
         for (btn, mode, color) in btn_led_updates {
             self.write_button_led(btn, mode, color, midi);
         }
-        for pot in updated_active_pots {
+        for (pot, norm) in updated_active_pots {
+            if self.connected
+                && self.device_model.has_endless_encoders()
+                && !self.active_pot_mode.is_mk4_relative()
+            {
+                let hw = (norm.clamp(0.0, 1.0) * 127.0).round().clamp(0.0, 127.0) as u8;
+                if let Some(bytes) = encode_pot_value_feedback(pot, hw) {
+                    let _ = midi.send_hardware(&bytes);
+                }
+            }
+            self.sync_single_encoder_oled(pot, midi);
             self.emit_ipc(&DaemonToGui::PotUpdate(self.pot_telemetry(pot)));
+        }
+        for fader in updated_active_faders {
+            self.sync_single_fader_oled(fader, midi);
+            self.emit_ipc(&DaemonToGui::FaderUpdate(self.fader_telemetry(fader)));
         }
     }
 
@@ -1285,7 +1647,21 @@ impl Router {
             "switched pad bank"
         );
         self.refresh_active_pot_bank();
+        self.refresh_active_fader_bank();
+        if self.device_model.has_endless_encoders() {
+            self.sync_mk4_encoder_positions(midi);
+        }
         self.repaint_leds_diff(midi);
+        self.sync_oled_all(midi);
+        if self.connected && self.device_model.has_oled() && self.config.midi.oled_enabled {
+            let bank = self.active_bank_name().to_string();
+            for frame in self
+                .oled_cache
+                .trigger_temp(self.device_model, "Bank", &bank)
+            {
+                let _ = midi.send_hardware(&frame);
+            }
+        }
         self.emit_mode_changed();
     }
 
@@ -1313,7 +1689,12 @@ impl Router {
         self.active_profile_idx = next_idx;
         let profile = &self.config.profiles[&self.profile_names[next_idx]];
         self.active_bank_idx = profile.initial_bank_index();
-        self.active_pot_mode = profile.default_pot_mode;
+        self.active_pot_mode =
+            if encode_pot_mode_for_model(self.device_model, profile.default_pot_mode).is_some() {
+                profile.default_pot_mode
+            } else {
+                PotMode::Device
+            };
         info!(
             profile = %self.active_profile_name(),
             bank = %self.active_bank_name(),
@@ -1321,10 +1702,27 @@ impl Router {
             "switched profile"
         );
         if self.connected {
-            let _ = midi.send_hardware(&encode_pot_mode(self.active_pot_mode));
+            if let Some(bytes) = encode_pot_mode_for_model(self.device_model, self.active_pot_mode)
+            {
+                let _ = midi.send_hardware(&bytes);
+            }
         }
         self.refresh_active_pot_bank();
+        self.refresh_active_fader_bank();
+        if self.device_model.has_endless_encoders() {
+            self.sync_mk4_encoder_positions(midi);
+        }
         self.repaint_leds_diff(midi);
+        self.sync_oled_all(midi);
+        if self.connected && self.device_model.has_oled() && self.config.midi.oled_enabled {
+            let prof = self.active_profile_name().to_string();
+            for frame in self
+                .oled_cache
+                .trigger_temp(self.device_model, "Profile", &prof)
+            {
+                let _ = midi.send_hardware(&frame);
+            }
+        }
         self.emit_mode_changed();
     }
 
@@ -1338,6 +1736,203 @@ impl Router {
                 self.takeover
                     .on_bank_switch(&(self.active_profile_idx, pb_idx));
             }
+        }
+    }
+
+    fn refresh_active_fader_bank(&mut self) {
+        let profile = &self.config.profiles[&self.profile_names[self.active_profile_idx]];
+        let bank_name = &profile.banks[self.active_bank_idx].name;
+        let next_fb = profile.resolve_fader_bank(self.active_fader_mode, bank_name);
+        if next_fb != self.active_fader_bank_idx {
+            self.active_fader_bank_idx = next_fb;
+            if let Some(fb_idx) = next_fb {
+                self.fader_takeover
+                    .on_bank_switch(&(self.active_profile_idx, fb_idx));
+            }
+        }
+    }
+
+    fn sync_mk4_encoder_positions(&mut self, midi: &mut dyn MidiSink) {
+        if !self.connected
+            || !self.device_model.has_endless_encoders()
+            || self.active_pot_mode.is_mk4_relative()
+        {
+            return;
+        }
+        let Some(pb_idx) = self.active_pot_bank_idx else {
+            return;
+        };
+        let profile_idx = self.active_profile_idx;
+        let entries: Vec<u8> = self.config.profiles[&self.profile_names[profile_idx]].pot_banks
+            [pb_idx]
+            .pots
+            .iter()
+            .map(|p| p.pot)
+            .collect();
+        for pot in entries {
+            if let Some(st) = self.takeover.state(&(profile_idx, pb_idx), pot) {
+                if let Some(target) = st.target_value {
+                    let hw = (target.clamp(0.0, 1.0) * 127.0).round().clamp(0.0, 127.0) as u8;
+                    if let Some(bytes) = encode_pot_value_feedback(pot, hw) {
+                        let _ = midi.send_hardware(&bytes);
+                    }
+                    self.takeover
+                        .sync_external_caught((profile_idx, pb_idx), pot, target);
+                }
+            }
+        }
+    }
+
+    fn sync_oled_preview_only(&mut self) {
+        let l1 = self.active_profile_name().to_string();
+        let l2 = format!("Bank: {}", self.active_bank_name());
+        let l3 = format!(
+            "Enc: {}",
+            self.active_pot_mode.display_label_for(self.device_model)
+        );
+        let _ = self.oled_cache.set_target(
+            DeviceModel::MiniMk3,
+            OLED_TARGET_STATIC,
+            OLED_CONFIG_THREE_LINE,
+            &[&l1, &l2, &l3],
+            false,
+        );
+    }
+
+    fn sync_oled_all(&mut self, midi: &mut dyn MidiSink) {
+        let l1 = self.active_profile_name().to_string();
+        let l2 = format!("Bank: {}", self.active_bank_name());
+        let l3 = format!(
+            "Enc: {}",
+            self.active_pot_mode.display_label_for(self.device_model)
+        );
+        let effective_model = if self.config.midi.oled_enabled {
+            self.device_model
+        } else {
+            DeviceModel::MiniMk3
+        };
+        let prev = self.oled_cache.static_lines();
+        let frames = self.oled_cache.set_target(
+            effective_model,
+            OLED_TARGET_STATIC,
+            OLED_CONFIG_THREE_LINE,
+            &[&l1, &l2, &l3],
+            true,
+        );
+        if self.connected && self.config.midi.oled_enabled {
+            for frame in frames {
+                let _ = midi.send_hardware(&frame);
+            }
+        }
+        let next = self.oled_cache.static_lines();
+        if next != prev {
+            self.emit_ipc(&DaemonToGui::OledUpdate { lines: next });
+        }
+
+        if self.connected && self.device_model.has_oled() && self.config.midi.oled_enabled {
+            for pot in 0..POT_COUNT as u8 {
+                self.sync_single_encoder_oled(pot, midi);
+            }
+            if self.device_model.has_faders() {
+                for fader in 0..FADER_COUNT as u8 {
+                    self.sync_single_fader_oled(fader, midi);
+                }
+            }
+        }
+    }
+
+    fn sync_single_encoder_oled(&mut self, pot: u8, midi: &mut dyn MidiSink) {
+        if !self.connected
+            || !self.device_model.has_oled()
+            || !self.config.midi.oled_enabled
+            || pot >= POT_COUNT as u8
+        {
+            return;
+        }
+        let title = self
+            .active_pot_mode
+            .display_label_for(self.device_model)
+            .to_string();
+        let (name, val) = if let Some(pb_idx) = self.active_pot_bank_idx {
+            let profile_idx = self.active_profile_idx;
+            let profile = &self.config.profiles[&self.profile_names[profile_idx]];
+            if let Some(entry) = profile.pot_banks[pb_idx].pots.iter().find(|p| p.pot == pot) {
+                let lbl = entry
+                    .label
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(|| format!("Enc {}", pot + 1), ToString::to_string);
+                let tgt = self
+                    .takeover
+                    .state(&(profile_idx, pb_idx), pot)
+                    .and_then(|st| st.target_value);
+                (lbl, format_action_value(&entry.action, tgt))
+            } else {
+                (format!("Enc {}", pot + 1), "Unassigned".to_string())
+            }
+        } else {
+            (format!("Enc {}", pot + 1), "Unassigned".to_string())
+        };
+        let frames = self.oled_cache.set_target(
+            self.device_model,
+            OLED_TARGET_ENCODER_START + pot,
+            OLED_CONFIG_THREE_LINE,
+            &[&title, &name, &val],
+            false,
+        );
+        for frame in frames {
+            let _ = midi.send_hardware(&frame);
+        }
+    }
+
+    fn sync_single_fader_oled(&mut self, fader: u8, midi: &mut dyn MidiSink) {
+        if !self.connected
+            || !self.device_model.has_oled()
+            || !self.device_model.has_faders()
+            || !self.config.midi.oled_enabled
+            || fader >= FADER_COUNT as u8
+        {
+            return;
+        }
+        let title = self.active_fader_mode.display_label().to_string();
+        let (name, val) = if let Some(fb_idx) = self.active_fader_bank_idx {
+            let profile_idx = self.active_profile_idx;
+            let profile = &self.config.profiles[&self.profile_names[profile_idx]];
+            if let Some(entry) = profile.fader_banks[fb_idx]
+                .faders
+                .iter()
+                .find(|f| f.fader == fader)
+            {
+                let default_name = if fader == 8 {
+                    "Master".to_string()
+                } else {
+                    format!("Fader {}", fader + 1)
+                };
+                let lbl = entry
+                    .label
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or(default_name, ToString::to_string);
+                let tgt = self
+                    .fader_takeover
+                    .state(&(profile_idx, fb_idx), fader)
+                    .and_then(|st| st.target_value);
+                (lbl, format_action_value(&entry.action, tgt))
+            } else {
+                (format!("Fader {}", fader + 1), "Unassigned".to_string())
+            }
+        } else {
+            (format!("Fader {}", fader + 1), "Unassigned".to_string())
+        };
+        let frames = self.oled_cache.set_target(
+            self.device_model,
+            OLED_TARGET_FADER_START + fader,
+            OLED_CONFIG_THREE_LINE,
+            &[&title, &name, &val],
+            false,
+        );
+        for frame in frames {
+            let _ = midi.send_hardware(&frame);
         }
     }
 
@@ -1484,7 +2079,10 @@ impl Router {
 
         for (btn, st) in self.collect_button_leds() {
             if let Some(addr) = self.button_map.address(btn) {
-                let _ = self.led_cache.set_button(addr, st.mode, st.color);
+                let kind = self.button_map.led_kind(btn);
+                let _ = self
+                    .led_cache
+                    .set_button_with_kind(addr, kind, st.mode, st.color);
             }
         }
     }
@@ -1521,7 +2119,8 @@ impl Router {
         midi: &mut dyn MidiSink,
     ) {
         if let Some(addr) = self.button_map.address(button) {
-            if let Some(msg) = self.led_cache.set_button(addr, mode, color) {
+            let kind = self.button_map.led_kind(button);
+            if let Some(msg) = self.led_cache.set_button_with_kind(addr, kind, mode, color) {
                 if self.connected {
                     let _ = midi.send_hardware(&msg);
                 }
@@ -1530,6 +2129,59 @@ impl Router {
                     mode,
                     color: color & 0x7F,
                 });
+            }
+        }
+    }
+}
+
+fn emit_continuous_action(
+    action: &PotAction,
+    norm: f32,
+    midi: &mut dyn MidiSink,
+    osc: &mut dyn OscSink,
+) {
+    match action {
+        PotAction::Cc {
+            channel,
+            cc,
+            min,
+            max,
+        } => {
+            let min_f = f32::from(*min);
+            let max_f = f32::from(*max);
+            let scaled = (min_f + norm * (max_f - min_f)).round().clamp(0.0, 127.0) as u8;
+            let msg = [0xB0 | (channel - 1), *cc, scaled];
+            let _ = midi.send_virtual(&msg);
+        }
+        PotAction::Osc {
+            address, min, max, ..
+        } => {
+            let scaled = min + norm * (max - min);
+            let osc_msg = OscMessage {
+                addr: address.clone(),
+                args: vec![OscType::Float(scaled)],
+            };
+            if let Err(err) = osc.send_osc(osc_msg) {
+                warn!(error = %err, "failed to send continuous OSC message");
+            }
+        }
+    }
+}
+
+fn format_action_value(action: &PotAction, target: Option<f32>) -> String {
+    let Some(norm) = target else {
+        return "-".to_string();
+    };
+    match action {
+        PotAction::Cc { min, max, .. } => {
+            let v = (f32::from(*min) + norm * (f32::from(*max) - f32::from(*min))).round() as i32;
+            format!("{v}")
+        }
+        PotAction::Osc { min, max, .. } => {
+            if min.abs() < 1e-4 && (max - 1.0).abs() < 1e-4 {
+                format!("{}%", (norm * 100.0).round() as i32)
+            } else {
+                format!("{:.2}", min + norm * (max - min))
             }
         }
     }
@@ -1572,7 +2224,9 @@ fn extract_osc_scalar(args: &[OscType]) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lkmini_core::protocol::{encode_pad_led, session_pad_to_note};
+    use lkmini_core::protocol::{
+        encode_pad_layout, encode_pad_led, encode_pot_mode, session_pad_to_note,
+    };
     use std::path::Path;
 
     #[derive(Default)]
@@ -2211,5 +2865,195 @@ color_active = 21
             .handle_event(Event::HardwareMidi(vec![0xBF, 21, 18]), &mut midi, &mut osc)
             .is_continue());
         assert_eq!(midi.virt, vec![vec![0xB0, 7, 18]]);
+    }
+
+    #[test]
+    fn mk4_connect_device_inquiry_upgrade_oled_and_faders() {
+        let toml = r#"
+default_profile = "mk4"
+
+[midi]
+device_model = "auto"
+oled_enabled = true
+relative_step_size = 0.05
+
+[profiles.mk4]
+default_bank = "main"
+default_pot_mode = "plugin"
+
+[profiles.mk4.buttons.play]
+type = "osc"
+address = "/play"
+mode = "momentary"
+color_idle = 23
+color_active = 21
+
+[profiles.mk4.buttons.fader_button_1]
+type = "osc"
+address = "/track/1/recarm"
+mode = "toggle"
+color_idle = 7
+color_active = 5
+
+[[profiles.mk4.banks]]
+name = "main"
+
+[[profiles.mk4.banks.pads]]
+pad = 0
+type = "note"
+channel = 10
+note = 36
+color_idle = 9
+color_active = 21
+
+[[profiles.mk4.pot_banks]]
+pot_mode = "plugin"
+
+[[profiles.mk4.pot_banks.pots]]
+pot = 0
+label = "Cutoff"
+type = "osc"
+address = "/fxparam/1/value"
+feedback_address = "/fxparam/1/value"
+
+[[profiles.mk4.pot_banks]]
+pot_mode = "transport"
+
+[[profiles.mk4.pot_banks.pots]]
+pot = 0
+label = "Jog"
+type = "osc"
+address = "/jog"
+
+[[profiles.mk4.fader_banks]]
+fader_mode = "volume"
+
+[[profiles.mk4.fader_banks.faders]]
+fader = 0
+label = "Vol 1"
+type = "osc"
+address = "/track/1/volume"
+feedback_address = "/track/1/volume"
+
+[[profiles.mk4.fader_banks.faders]]
+fader = 8
+label = "Master"
+type = "cc"
+channel = 1
+cc = 7
+"#;
+        let cfg = Config::parse_str(toml, Path::new("mk4_router.toml")).unwrap();
+        let mut router = Router::new(cfg, "mk4").unwrap();
+        let mut midi = MockMidi::default();
+        let mut osc = MockOsc::default();
+
+        // Generic MK4 port name initially infers Mk4Compact
+        assert!(router
+            .handle_event(
+                Event::DeviceConnected {
+                    port_name: Some("Launchkey MK4 DAW".to_string())
+                },
+                &mut midi,
+                &mut osc
+            )
+            .is_continue());
+        assert_eq!(router.device_model(), DeviceModel::Mk4Compact);
+        assert_eq!(midi.hw[0], DAW_MODE_ENTER);
+        assert!(midi.hw.contains(&UNIVERSAL_DEVICE_INQUIRY.to_vec()));
+        assert!(midi.hw.contains(&vec![0xB6, 0x1D, 0x02])); // DAW pad mode
+        assert!(midi.hw.contains(&vec![0xB6, 0x1E, 0x02])); // Plugin encoder mode
+        assert!(midi.hw.contains(&vec![0xB3, 115, 32])); // Monochrome dim Play button LED
+        midi.hw.clear();
+
+        // Device Inquiry reply identifies Launchkey MK4 49 (0x45) -> upgrades to Mk4Full
+        let reply_49 = vec![
+            0xF0, 0x7E, 0x00, 0x06, 0x02, 0x00, 0x20, 0x29, 0x45, 0x01, 0x00, 0x00, 0xF7,
+        ];
+        assert!(router
+            .handle_event(Event::HardwareMidi(reply_49), &mut midi, &mut osc)
+            .is_continue());
+        assert_eq!(router.device_model(), DeviceModel::Mk4Full);
+        assert!(midi.hw.contains(&vec![0xB6, 0x1F, 0x01])); // Volume fader mode sent on upgrade
+        assert!(midi.hw.contains(&vec![0xB0, 37, 7])); // FaderButton1 RGB LED painted
+                                                       // OLED stationary display SysEx emitted with Regular MK4 header (02 14)
+        assert!(midi
+            .hw
+            .iter()
+            .any(|m| m.starts_with(&[0xF0, 0x00, 0x20, 0x29, 0x02, 0x14, 0x04, 0x20])));
+        midi.hw.clear();
+
+        // OSC feedback in Plugin mode syncs MK4 endless encoder hardware position directly (no pickup needed!)
+        assert!(router
+            .handle_event(
+                Event::OscIn(OscMessage {
+                    addr: "/fxparam/1/value".to_string(),
+                    args: vec![OscType::Float(0.5)],
+                }),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert!(midi.hw.contains(&vec![0xBF, 21, 64]));
+        midi.hw.clear();
+
+        // Switch encoder mode to Transport (Ch 7 CC 30 = 5) and send relative delta (+2 -> 66)
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xB6, 30, 5]), &mut midi, &mut osc,)
+            .is_continue());
+        assert_eq!(router.active_pot_mode(), PotMode::Transport);
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xBF, 85, 66]), &mut midi, &mut osc,)
+            .is_continue());
+        assert_eq!(osc.sent.len(), 1);
+        assert_eq!(osc.sent[0].addr, "/jog");
+        if let OscType::Float(v) = osc.sent[0].args[0] {
+            assert!((v - 0.6).abs() < 1e-4);
+        } else {
+            panic!("expected Float");
+        }
+        osc.sent.clear();
+
+        // Fader 0 soft-takeover + Master fader 8 (CC 13) emission
+        assert!(router
+            .handle_event(
+                Event::OscIn(OscMessage {
+                    addr: "/track/1/volume".to_string(),
+                    args: vec![OscType::Float(0.5)],
+                }),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xBF, 5, 20]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(osc.sent.is_empty()); // suppressed until crossing 0.5
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xBF, 5, 64]), &mut midi, &mut osc)
+            .is_continue());
+        assert_eq!(osc.sent.len(), 1);
+        assert_eq!(osc.sent[0].addr, "/track/1/volume");
+
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 13, 100]),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert_eq!(midi.virt, vec![vec![0xB0, 7, 100]]);
+        midi.hw.clear();
+
+        // Clean shutdown cancels OLED targets before DAW_MODE_EXIT
+        assert!(router
+            .handle_event(Event::Shutdown, &mut midi, &mut osc)
+            .is_break());
+        let last = midi.hw.last().unwrap();
+        assert_eq!(*last, DAW_MODE_EXIT.to_vec());
+        assert!(midi.hw.len() >= 2);
+        assert!(midi
+            .hw
+            .iter()
+            .any(|m| m.starts_with(&[0xF0, 0x00, 0x20, 0x29, 0x02, 0x14, 0x04])));
     }
 }

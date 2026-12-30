@@ -5,8 +5,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
+use crate::device::DeviceModel;
 use crate::error::{DaemonError, Result};
-use crate::protocol::{ControlButton, LedMode, LedTarget, PotMode, PAD_COUNT, POT_COUNT};
+use crate::protocol::{
+    ControlButton, FaderMode, LedMode, LedTarget, PotMode, FADER_COUNT, PAD_COUNT, POT_COUNT,
+};
 
 /// Current NDJSON IPC wire protocol version.
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -51,24 +54,35 @@ impl<T> IpcFrame<T> {
 }
 
 /// Messages sent from `lkmini-daemon` to connected `lkmini-gui` clients.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum DaemonToGui {
     FullState {
         device_connected: bool,
         port_name: Option<String>,
+        #[serde(default)]
+        device_model: DeviceModel,
         config: Box<Config>,
         active_profile: String,
         active_bank: String,
         active_pot_mode: PotMode,
+        #[serde(default)]
+        active_fader_mode: FaderMode,
         shift_held: bool,
         pad_leds: [(LedMode, u8); PAD_COUNT],
         pad_pressed: [bool; PAD_COUNT],
         pots: [PotTelemetry; POT_COUNT],
+        #[serde(default = "default_faders")]
+        faders: [PotTelemetry; FADER_COUNT],
+        #[serde(default)]
+        oled_lines: [String; 3],
     },
     DeviceStatus {
         connected: bool,
         port_name: Option<String>,
+        #[serde(default)]
+        device_model: DeviceModel,
     },
     PadActivity {
         index: u8,
@@ -80,6 +94,10 @@ pub enum DaemonToGui {
         pressed: bool,
     },
     PotUpdate(PotTelemetry),
+    FaderUpdate(PotTelemetry),
+    OledUpdate {
+        lines: [String; 3],
+    },
     LedUpdate {
         target: LedTarget,
         mode: LedMode,
@@ -89,12 +107,18 @@ pub enum DaemonToGui {
         active_profile: String,
         active_bank: String,
         active_pot_mode: PotMode,
+        #[serde(default)]
+        active_fader_mode: FaderMode,
         shift_held: bool,
     },
     ConfigApplied {
         ok: bool,
         error: Option<String>,
     },
+}
+
+fn default_faders() -> [PotTelemetry; FADER_COUNT] {
+    std::array::from_fn(|i| PotTelemetry::empty(i as u8))
 }
 
 impl DaemonToGui {
@@ -105,6 +129,8 @@ impl DaemonToGui {
             Self::PadActivity { .. }
                 | Self::ButtonActivity { .. }
                 | Self::PotUpdate(_)
+                | Self::FaderUpdate(_)
+                | Self::OledUpdate { .. }
                 | Self::LedUpdate { .. }
         )
     }
@@ -122,6 +148,7 @@ pub enum GuiToDaemon {
     SelectProfile(String),
     SelectBank(String),
     SelectPotMode(PotMode),
+    SelectFaderMode(FaderMode),
     PreviewLed {
         target: LedTarget,
         mode: LedMode,
@@ -258,22 +285,37 @@ mod tests {
             target_value: Some(0.5),
             caught: i % 2 == 0,
         });
+        let faders = std::array::from_fn(|i| PotTelemetry {
+            index: i as u8,
+            hw_value: Some((i * 12) as u8),
+            target_value: Some(0.75),
+            caught: i % 2 == 1,
+        });
         let variants = vec![
             DaemonToGui::FullState {
                 device_connected: true,
-                port_name: Some("Launchkey Mini MK3 DAW".to_string()),
+                port_name: Some("Launchkey MK4 49 DAW".to_string()),
+                device_model: DeviceModel::Mk4Full,
                 config: Box::new(cfg),
                 active_profile: "default".to_string(),
                 active_bank: "bank_1".to_string(),
                 active_pot_mode: PotMode::Device,
+                active_fader_mode: FaderMode::Volume,
                 shift_held: true,
                 pad_leds: [(LedMode::Solid, 21); PAD_COUNT],
                 pad_pressed: [false; PAD_COUNT],
                 pots,
+                faders,
+                oled_lines: [
+                    "default".to_string(),
+                    "Bank: bank_1".to_string(),
+                    "Enc: Plugin".to_string(),
+                ],
             },
             DaemonToGui::DeviceStatus {
                 connected: false,
                 port_name: None,
+                device_model: DeviceModel::MiniMk4,
             },
             DaemonToGui::PadActivity {
                 index: 5,
@@ -290,6 +332,19 @@ mod tests {
                 target_value: Some(0.5),
                 caught: false,
             }),
+            DaemonToGui::FaderUpdate(PotTelemetry {
+                index: 8,
+                hw_value: Some(100),
+                target_value: Some(0.8),
+                caught: true,
+            }),
+            DaemonToGui::OledUpdate {
+                lines: [
+                    "reaper".to_string(),
+                    "Bank: drums".to_string(),
+                    "Enc: Plugin".to_string(),
+                ],
+            },
             DaemonToGui::LedUpdate {
                 target: LedTarget::Pad(3),
                 mode: LedMode::Flashing,
@@ -307,6 +362,7 @@ mod tests {
                 active_profile: "default".to_string(),
                 active_bank: "bank_1".to_string(),
                 active_pot_mode: PotMode::Volume,
+                active_fader_mode: FaderMode::Custom1,
                 shift_held: false,
             },
             DaemonToGui::ConfigApplied {
@@ -336,6 +392,7 @@ mod tests {
             GuiToDaemon::SelectProfile("reaper".to_string()),
             GuiToDaemon::SelectBank("drums".to_string()),
             GuiToDaemon::SelectPotMode(PotMode::Pan),
+            GuiToDaemon::SelectFaderMode(FaderMode::Custom2),
             GuiToDaemon::PreviewLed {
                 target: LedTarget::Pad(7),
                 mode: LedMode::Solid,
