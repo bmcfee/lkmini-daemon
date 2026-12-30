@@ -1,6 +1,6 @@
 [package]
 name = "lkmini-daemon"
-description = "Standalone headless Linux MIDI/OSC daemon for the Novation Launchkey Mini MK3"
+description = "Standalone headless Linux MIDI/OSC daemon for Novation Launchkey MK3 & MK4"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

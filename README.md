@@ -61,7 +61,7 @@ That's it:
 - Both `lkmini-daemon` and `lkmini-gui` are installed to `/usr/bin/`.
 - The systemd user service is installed to `/usr/lib/systemd/user/lkmini-daemon.service` and starts automatically on login.
 - A starter `~/.config/lkmini-daemon/config.toml` (with **REAPER** and **Renoise** profiles) is created automatically on first launch.
-- **Launchkey Mini MK3** (`lkmini-gui`) appears in your desktop application menu (right-click the launcher for **Launch Compact HUD**).
+- **Novation Launchkey** (`lkmini-gui`) appears in your desktop application menu (right-click the launcher for **Launch Compact HUD**).
 
 ### Option 2: Pre-built Linux Tarball
 
@@ -134,8 +134,8 @@ gtk-update-icon-cache -q -t -f ~/.local/share/icons/hicolor 2>/dev/null || true
 
 Once the systemd user service is enabled (`systemctl --user enable --now lkmini-daemon`):
 
-1. **Plug in your Launchkey Mini MK3 anytime**: `lkmini-daemon` runs quietly in the background and automatically connects to Port 2, enters DAW Session mode, and paints your pad LEDs. Unplugging and replugging recovers automatically without restarting your DAW.
-2. **Switch profiles or edit mappings live**: Open **Launchkey Mini MK3** (`lkmini-gui`) from your application menu to switch between `reaper` and `renoise` profiles, edit pads/knobs/buttons, preview RGB pad colors live on the hardware, and click **Apply** (live test) or **Save** (persist to `config.toml`).
+1. **Plug in your Launchkey MK3 or MK4 anytime**: `lkmini-daemon` runs quietly in the background and automatically connects to Port 2, enters DAW Session mode, and paints your pad LEDs. Unplugging and replugging recovers automatically without restarting your DAW.
+2. **Switch profiles or edit mappings live**: Open **Novation Launchkey** (`lkmini-gui`) from your application menu to switch between `reaper` and `renoise` profiles, edit pads/knobs/buttons, preview RGB pad colors live on the hardware, and click **Apply** (live test) or **Save** (persist to `config.toml`).
 3. **Use the Compact HUD while performing**: Launch `lkmini-gui --hud` (or toggle **HUD Mode** in the toolbar) for a compact live legend showing your active bank, pad labels/colors, and soft-takeover knob catch indicators.
 4. **MIDI Learn in synth plugins (e.g., Vital)**: Hold **`Shift` + press the `Custom` pot pad** on the hardware—or click **Custom** in the `lkmini-gui` Pot Mode bar—to send standard MIDI CCs directly on Port 1 into plugin MIDI Learn. Switch back to **Device**, **Volume**, or **Pan** for DAW OSC control.
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Novation Launchkey Mini MK3 MIDI/OSC Daemon
+Description=Novation Launchkey MK3 & MK4 MIDI/OSC Daemon
 Documentation=https://github.com/bmcfee/lkmini-daemon
 After=sound.target pipewire.service pipewire-pulse.service
 

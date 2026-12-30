@@ -121,7 +121,7 @@ jobs:
             echo ""
             echo "lkmini-daemon installed. To start it automatically on login, run:"
             echo "  systemctl --user enable --now lkmini-daemon"
-            echo "Then launch 'Launchkey Mini MK3' (lkmini-gui) from your application menu."
+            echo "Then launch 'Novation Launchkey' (lkmini-gui) from your application menu."
             echo ""
           fi
           EOF
@@ -150,8 +150,8 @@ jobs:
           Depends: libasound2t64 | libasound2
           Recommends: libgl1, libx11-6 | libwayland-client0
           Maintainer: lkmini-daemon contributors
-          Description: Standalone Linux MIDI/OSC daemon and GUI for Novation Launchkey Mini MK3
-           Binds exclusively to Launchkey Mini MK3 Port 2 (DAW), exposing ALSA
+          Description: Standalone Linux MIDI/OSC daemon and GUI for Novation Launchkey MK3 & MK4
+           Binds exclusively to Launchkey MK3/MK4 Port 2 (DAW), exposing ALSA
            virtual MIDI ports, a bidirectional UDP OSC bridge with soft takeover,
            LED caching, hotplug recovery, and an egui visual editor and live HUD.
           EOF

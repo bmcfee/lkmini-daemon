@@ -13,7 +13,7 @@ use crate::router::Event;
 
 /// Trait abstraction for outbound MIDI messages so the router can be unit-tested without ALSA.
 pub trait MidiSink {
-    /// Send a raw MIDI message to Launchkey Mini MK3 hardware Port 2.
+    /// Send a raw MIDI message to Launchkey MK3 / MK4 hardware Port 2.
     fn send_hardware(&mut self, msg: &[u8]) -> Result<()>;
     /// Send a translated MIDI message to the ALSA virtual output port (`lkmini-daemon Out`).
     fn send_virtual(&mut self, msg: &[u8]) -> Result<()>;
@@ -32,7 +32,7 @@ pub fn list_ports() -> Result<(Vec<String>, Vec<String>)> {
     Ok((inputs, outputs))
 }
 
-/// Pure port-selection algorithm for Launchkey Mini MK3 Port 2.
+/// Pure port-selection algorithm for Launchkey MK3 / MK4 Port 2.
 pub fn find_hardware_port_index(
     port_names: &[String],
     override_match: Option<&str>,

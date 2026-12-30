@@ -1170,35 +1170,16 @@ fn show_button_inspector(
             changed |= edit_optional_osc_off_args(ui, "btn_off_args", off_args);
             changed |= edit_optional_osc_feedback(ui, feedback_address);
             changed |= edit_led_mode(ui, "Active LED Mode", led_mode_active);
-            if led_kind != ButtonLedKind::None {
-                if let Some(addr) = btn_addr {
-                    let target = LedTarget::Button(addr);
-                    if edit_palette_color_row(
-                        ui,
-                        "Idle Color",
-                        color_idle,
-                        PalettePickerSlot::ButtonIdle,
-                        target,
-                        LedMode::Solid,
-                        state,
-                        client,
-                    ) {
-                        changed = true;
-                    }
-                    if edit_palette_color_row(
-                        ui,
-                        "Active Color",
-                        color_active,
-                        PalettePickerSlot::ButtonActive,
-                        target,
-                        *led_mode_active,
-                        state,
-                        client,
-                    ) {
-                        changed = true;
-                    }
-                }
-            }
+            changed |= edit_button_led_colors(
+                ui,
+                led_kind,
+                btn_addr,
+                color_idle,
+                color_active,
+                *led_mode_active,
+                state,
+                client,
+            );
         }
         ButtonAction::Cc {
             channel,
@@ -1227,35 +1208,16 @@ fn show_button_inspector(
                     .changed();
             });
             changed |= edit_led_mode(ui, "Active LED Mode", led_mode_active);
-            if led_kind != ButtonLedKind::None {
-                if let Some(addr) = btn_addr {
-                    let target = LedTarget::Button(addr);
-                    if edit_palette_color_row(
-                        ui,
-                        "Idle Color",
-                        color_idle,
-                        PalettePickerSlot::ButtonIdle,
-                        target,
-                        LedMode::Solid,
-                        state,
-                        client,
-                    ) {
-                        changed = true;
-                    }
-                    if edit_palette_color_row(
-                        ui,
-                        "Active Color",
-                        color_active,
-                        PalettePickerSlot::ButtonActive,
-                        target,
-                        *led_mode_active,
-                        state,
-                        client,
-                    ) {
-                        changed = true;
-                    }
-                }
-            }
+            changed |= edit_button_led_colors(
+                ui,
+                led_kind,
+                btn_addr,
+                color_idle,
+                color_active,
+                *led_mode_active,
+                state,
+                client,
+            );
         }
         ButtonAction::BankSelect { target_bank } => {
             egui::ComboBox::from_label("Target Bank")
@@ -1290,6 +1252,48 @@ fn show_button_inspector(
             profile.buttons.insert(button, entry);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_button_led_colors(
+    ui: &mut egui::Ui,
+    led_kind: ButtonLedKind,
+    btn_addr: Option<ButtonAddress>,
+    color_idle: &mut Color,
+    color_active: &mut Color,
+    active_led_mode: LedMode,
+    state: &mut GuiState,
+    client: &IpcClient,
+) -> bool {
+    if led_kind == ButtonLedKind::None {
+        return false;
+    }
+    let Some(addr) = btn_addr else {
+        return false;
+    };
+    let target = LedTarget::Button(addr);
+    let mut changed = false;
+    changed |= edit_palette_color_row(
+        ui,
+        "Idle Color",
+        color_idle,
+        PalettePickerSlot::ButtonIdle,
+        target,
+        LedMode::Solid,
+        state,
+        client,
+    );
+    changed |= edit_palette_color_row(
+        ui,
+        "Active Color",
+        color_active,
+        PalettePickerSlot::ButtonActive,
+        target,
+        active_led_mode,
+        state,
+        client,
+    );
+    changed
 }
 
 /// Modal Settings window editing OSC endpoints, hardware Port 2 match, default takeover, and default profile.

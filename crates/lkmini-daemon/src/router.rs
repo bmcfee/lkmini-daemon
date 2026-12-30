@@ -1598,7 +1598,9 @@ impl Router {
                                     let norm = ((f32::from(d2) - f32::from(*min))
                                         / (f32::from(*max) - f32::from(*min)))
                                     .clamp(0.0, 1.0);
-                                    if self.device_model.has_endless_encoders()
+                                    let is_active_bank = self.active_pot_bank_idx == Some(pb_idx);
+                                    if is_active_bank
+                                        && self.device_model.has_endless_encoders()
                                         && !self.active_pot_mode.is_mk4_relative()
                                     {
                                         self.takeover.sync_external_caught(
@@ -1613,7 +1615,7 @@ impl Router {
                                             norm,
                                         );
                                     }
-                                    if self.active_pot_bank_idx == Some(pb_idx) {
+                                    if is_active_bank {
                                         updated_active_pots.push((entry.pot, norm));
                                     }
                                 }
@@ -1732,7 +1734,9 @@ impl Router {
                         {
                             if fb == &msg.addr && (max - min).abs() > f32::EPSILON {
                                 let norm = ((raw - min) / (max - min)).clamp(0.0, 1.0);
-                                if self.device_model.has_endless_encoders()
+                                let is_active_bank = self.active_pot_bank_idx == Some(pb_idx);
+                                if is_active_bank
+                                    && self.device_model.has_endless_encoders()
                                     && !self.active_pot_mode.is_mk4_relative()
                                 {
                                     self.takeover.sync_external_caught(
@@ -1747,7 +1751,7 @@ impl Router {
                                         norm,
                                     );
                                 }
-                                if self.active_pot_bank_idx == Some(pb_idx) {
+                                if is_active_bank {
                                     updated_active_pots.push((entry.pot, norm));
                                 }
                                 trace!(
@@ -3790,5 +3794,89 @@ name = "mixer"
             .filter(|m| m.starts_with(&[0xF0, 0x00, 0x20, 0x29, 0x02, 0x0F, 0x04]))
             .collect();
         assert_eq!(line_frames, vec![&expected_line1]);
+    }
+
+    #[test]
+    fn inactive_mk4_pot_bank_feedback_does_not_clobber_active_encoder() {
+        let toml = r#"
+[midi]
+device_model = "mk4_compact"
+
+[osc]
+enabled = false
+
+[profiles.main]
+default_pot_mode = "plugin"
+
+[[profiles.main.banks]]
+name = "bank_1"
+
+[[profiles.main.pot_banks]]
+pot_mode = "device"
+
+[[profiles.main.pot_banks.pots]]
+pot = 0
+type = "osc"
+address = "/fx/1"
+feedback_address = "/fx/1"
+
+[[profiles.main.pot_banks]]
+pot_mode = "volume"
+
+[[profiles.main.pot_banks.pots]]
+pot = 0
+type = "osc"
+address = "/track/1/volume"
+feedback_address = "/track/1/volume"
+"#;
+        let cfg = Config::parse_str(toml, Path::new("mk4_inactive_bank.toml")).unwrap();
+        let mut router = Router::new(cfg, "main").unwrap();
+        let mut midi = MockMidi::default();
+        let mut osc = MockOsc::default();
+
+        assert!(router
+            .handle_event(
+                Event::DeviceConnected {
+                    port_name: Some("Launchkey MK4 37 DAW".to_string())
+                },
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+
+        // Turn encoder 0 on active Plugin/Device bank -> sets physical_hw = 100
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 21, 100]),
+                &mut midi,
+                &mut osc
+            )
+            .is_continue());
+        midi.hw.clear();
+
+        // Incoming OSC feedback for INACTIVE Volume bank (target = 0.25 -> ~32) must NOT overwrite
+        // active encoder 0 physical_hw or emit [0xBF, 21, 32] on Plugin mode
+        assert!(router
+            .handle_event(
+                Event::OscIn(OscMessage {
+                    addr: "/track/1/volume".to_string(),
+                    args: vec![OscType::Float(0.25)],
+                }),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert!(!midi.hw.contains(&vec![0xBF, 21, 32]));
+        assert_eq!(router.pot_telemetry(0).hw_value, Some(100));
+
+        // Switching to Volume mode syncs hardware encoder 0 to 0.25 (hw = 32)
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xB6, 30, 0x01]),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert!(midi.hw.contains(&vec![0xBF, 21, 32]));
     }
 }

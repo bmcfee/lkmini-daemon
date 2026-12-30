@@ -219,26 +219,29 @@ pub fn decode_ndjson_line<T: DeserializeOwned>(line: &str) -> Result<T> {
     Ok(frame.payload)
 }
 
-/// Read the next NDJSON frame from a buffered reader with a strict 1 MiB line cap.
-/// Returns `Ok(None)` on clean EOF.
+/// Read the next NDJSON frame from a buffered reader with a strict 1 MiB line cap,
+/// skipping empty/whitespace-only keepalive lines. Returns `Ok(None)` on clean EOF.
 pub fn read_ndjson_line<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>> {
     let mut buf = Vec::new();
     let max_read = (MAX_IPC_LINE_BYTES + 1) as u64;
-    let n = reader.take(max_read).read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
+    loop {
+        buf.clear();
+        let n = reader.take(max_read).read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if buf.len() > MAX_IPC_LINE_BYTES {
+            return Err(DaemonError::Ipc(format!(
+                "incoming IPC line exceeded {MAX_IPC_LINE_BYTES} byte limit"
+            )));
+        }
+        let text = std::str::from_utf8(&buf)
+            .map_err(|e| DaemonError::Ipc(format!("invalid UTF-8 in IPC frame: {e}")))?;
+        if text.trim().is_empty() {
+            continue;
+        }
+        return decode_ndjson_line(text).map(Some);
     }
-    if buf.len() > MAX_IPC_LINE_BYTES {
-        return Err(DaemonError::Ipc(format!(
-            "incoming IPC line exceeded {MAX_IPC_LINE_BYTES} byte limit"
-        )));
-    }
-    let text = std::str::from_utf8(&buf)
-        .map_err(|e| DaemonError::Ipc(format!("invalid UTF-8 in IPC frame: {e}")))?;
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    decode_ndjson_line(text).map(Some)
 }
 
 /// Atomically validate and write `config` as TOML to `path`:
@@ -438,6 +441,26 @@ mod tests {
         let mut cursor = Cursor::new(huge.as_bytes());
         let res: Result<Option<GuiToDaemon>> = read_ndjson_line(&mut cursor);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn read_ndjson_line_skips_blank_lines_until_eof() {
+        let frame1 = encode_ndjson_line(&GuiToDaemon::RequestFullState).unwrap();
+        let frame2 = encode_ndjson_line(&GuiToDaemon::ClearLedPreview).unwrap();
+        let stream = format!("\n  \r\n{frame1}\n\n{frame2}\n  \n");
+        let mut cursor = Cursor::new(stream.as_bytes());
+        assert_eq!(
+            read_ndjson_line::<_, GuiToDaemon>(&mut cursor).unwrap(),
+            Some(GuiToDaemon::RequestFullState)
+        );
+        assert_eq!(
+            read_ndjson_line::<_, GuiToDaemon>(&mut cursor).unwrap(),
+            Some(GuiToDaemon::ClearLedPreview)
+        );
+        assert_eq!(
+            read_ndjson_line::<_, GuiToDaemon>(&mut cursor).unwrap(),
+            None
+        );
     }
 
     #[test]

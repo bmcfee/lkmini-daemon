@@ -34,25 +34,7 @@ impl IpcBroadcaster {
             return;
         };
         let droppable = msg.is_droppable_telemetry();
-        clients.retain(|slot| match slot.tx.try_send(msg.clone()) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                if droppable {
-                    trace!(
-                        client_id = slot.id,
-                        "dropping telemetry for slow IPC client"
-                    );
-                    true
-                } else {
-                    warn!(
-                        client_id = slot.id,
-                        "disconnecting stalled IPC client (outbound queue full)"
-                    );
-                    false
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => false,
-        });
+        clients.retain(|slot| try_deliver(slot, msg.clone(), droppable));
     }
 
     /// Send `msg` to a specific GUI client without blocking.
@@ -61,28 +43,10 @@ impl IpcBroadcaster {
             return;
         };
         let droppable = msg.is_droppable_telemetry();
-        let mut remove_idx = None;
-        for (idx, slot) in clients.iter().enumerate() {
-            if slot.id == client_id {
-                match slot.tx.try_send(msg) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        if droppable {
-                            trace!(client_id, "dropping telemetry for slow IPC client");
-                        } else {
-                            warn!(client_id, "disconnecting stalled IPC client");
-                            remove_idx = Some(idx);
-                        }
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        remove_idx = Some(idx);
-                    }
-                }
-                break;
+        if let Some(idx) = clients.iter().position(|c| c.id == client_id) {
+            if !try_deliver(&clients[idx], msg, droppable) {
+                clients.remove(idx);
             }
-        }
-        if let Some(idx) = remove_idx {
-            clients.remove(idx);
         }
     }
 
@@ -102,6 +66,28 @@ impl IpcBroadcaster {
         if let Ok(mut clients) = self.clients.lock() {
             clients.clear();
         }
+    }
+}
+
+fn try_deliver(slot: &ClientSlot, msg: DaemonToGui, droppable: bool) -> bool {
+    match slot.tx.try_send(msg) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            if droppable {
+                trace!(
+                    client_id = slot.id,
+                    "dropping telemetry for slow IPC client"
+                );
+                true
+            } else {
+                warn!(
+                    client_id = slot.id,
+                    "disconnecting stalled IPC client (outbound queue full)"
+                );
+                false
+            }
+        }
+        Err(TrySendError::Disconnected(_)) => false,
     }
 }
 
