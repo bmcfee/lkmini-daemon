@@ -109,7 +109,9 @@ fn show_pad_inspector(ui: &mut egui::Ui, pad: u8, state: &mut GuiState, client: 
         let prev_label = current_entry.as_ref().and_then(|e| e.label.clone());
         let (prev_idle, prev_active) = current_entry
             .as_ref()
-            .map_or((Color(45), Color(21)), |e| e.action.colors());
+            .map_or((Color::Palette(45), Color::Palette(21)), |e| {
+                e.action.colors()
+            });
         let default_bank = bank_names
             .first()
             .cloned()
@@ -378,37 +380,33 @@ fn show_pad_inspector(ui: &mut egui::Ui, pad: u8, state: &mut GuiState, client: 
     }
 
     ui.separator();
-    ui.label("RGB LED Colors (Launchkey 128-color palette):");
+    ui.label("LED Color (128-color palette or 24-bit #RRGGBB):");
     let (idle_color, active_color) = entry.action.colors_mut();
     let target = LedTarget::Pad(pad);
-    let mut idle_val = idle_color.index();
-    let mut active_val = active_color.index();
 
     if edit_palette_color_row(
         ui,
         "Idle Color",
-        &mut idle_val,
+        idle_color,
         PalettePickerSlot::PadIdle,
         target,
         LedMode::Solid,
         state,
         client,
     ) {
-        *idle_color = Color(idle_val);
         changed = true;
     }
 
     if edit_palette_color_row(
         ui,
         "Active Color",
-        &mut active_val,
+        active_color,
         PalettePickerSlot::PadActive,
         target,
         active_led_mode_for_preview,
         state,
         client,
     ) {
-        *active_color = Color(active_val);
         changed = true;
     }
 
@@ -1015,7 +1013,11 @@ fn button_layer_pair(
             }
             _ => None,
         },
-        DeviceModel::Mk4Compact | DeviceModel::Mk4Full => None,
+        DeviceModel::Mk3Compact
+        | DeviceModel::Mk3Full
+        | DeviceModel::Mk3Full88
+        | DeviceModel::Mk4Compact
+        | DeviceModel::Mk4Full => None,
     }
 }
 
@@ -1093,8 +1095,8 @@ fn show_button_inspector(
                     off_args: None,
                     mode: TriggerMode::Momentary,
                     feedback_address: Some("/play".to_string()),
-                    color_idle: Color(23),
-                    color_active: Color(21),
+                    color_idle: Color::Palette(23),
+                    color_active: Color::Palette(21),
                     led_mode_active: LedMode::Solid,
                 },
             }),
@@ -1106,8 +1108,8 @@ fn show_button_inspector(
                     mode: TriggerMode::Momentary,
                     on_value: 127,
                     off_value: 0,
-                    color_idle: Color(1),
-                    color_active: Color(21),
+                    color_idle: Color::Palette(1),
+                    color_active: Color::Palette(21),
                     led_mode_active: LedMode::Solid,
                 },
             }),
@@ -1216,32 +1218,28 @@ fn show_button_inspector(
             if led_kind != ButtonLedKind::None {
                 if let Some(addr) = btn_addr {
                     let target = LedTarget::Button(addr);
-                    let mut iv = color_idle.index();
-                    let mut av = color_active.index();
                     if edit_palette_color_row(
                         ui,
                         "Idle Color",
-                        &mut iv,
+                        color_idle,
                         PalettePickerSlot::ButtonIdle,
                         target,
                         LedMode::Solid,
                         state,
                         client,
                     ) {
-                        *color_idle = Color(iv);
                         changed = true;
                     }
                     if edit_palette_color_row(
                         ui,
                         "Active Color",
-                        &mut av,
+                        color_active,
                         PalettePickerSlot::ButtonActive,
                         target,
                         *led_mode_active,
                         state,
                         client,
                     ) {
-                        *color_active = Color(av);
                         changed = true;
                     }
                 }
@@ -1277,32 +1275,28 @@ fn show_button_inspector(
             if led_kind != ButtonLedKind::None {
                 if let Some(addr) = btn_addr {
                     let target = LedTarget::Button(addr);
-                    let mut iv = color_idle.index();
-                    let mut av = color_active.index();
                     if edit_palette_color_row(
                         ui,
                         "Idle Color",
-                        &mut iv,
+                        color_idle,
                         PalettePickerSlot::ButtonIdle,
                         target,
                         LedMode::Solid,
                         state,
                         client,
                     ) {
-                        *color_idle = Color(iv);
                         changed = true;
                     }
                     if edit_palette_color_row(
                         ui,
                         "Active Color",
-                        &mut av,
+                        color_active,
                         PalettePickerSlot::ButtonActive,
                         target,
                         *led_mode_active,
                         state,
                         client,
                     ) {
-                        *color_active = Color(av);
                         changed = true;
                     }
                 }
@@ -1367,7 +1361,7 @@ pub fn show_settings_dialog(ctx: &egui::Context, state: &mut GuiState) {
             });
 
             ui.separator();
-            ui.heading("Hardware MIDI & MK4 Options");
+            ui.heading("Hardware MIDI & Display Options");
             let prev_model_setting = state.draft_config.midi.device_model;
             egui::ComboBox::from_label("Device Model")
                 .selected_text(state.draft_config.midi.device_model.display_label())
@@ -1388,7 +1382,11 @@ pub fn show_settings_dialog(ctx: &egui::Context, state: &mut GuiState) {
             }
             ui.checkbox(
                 &mut state.draft_config.midi.oled_enabled,
-                "Enable MK4 OLED display feedback",
+                "Enable hardware display feedback (MK3 2×16 LCD / MK4 OLED)",
+            );
+            ui.checkbox(
+                &mut state.draft_config.midi.forward_aftertouch,
+                "Forward pad aftertouch (Poly AT / Channel Pressure)",
             );
             ui.horizontal(|ui| {
                 ui.label("Relative Encoder Step (Transport):");
@@ -1707,7 +1705,7 @@ fn edit_osc_args_list(ui: &mut egui::Ui, label: &str, args: &mut Vec<OscArgValue
 fn edit_palette_color_row(
     ui: &mut egui::Ui,
     label: &str,
-    color_idx: &mut u8,
+    color: &mut Color,
     slot: PalettePickerSlot,
     preview_target: LedTarget,
     preview_mode: LedMode,
@@ -1716,7 +1714,9 @@ fn edit_palette_color_row(
 ) -> bool {
     let mut changed = false;
     let is_open = state.palette_picker_open == Some(slot);
-    let (r, g, b) = palette_rgb(*color_idx);
+    let (r, g, b) = color.to_rgb();
+    let mut idx = color.index();
+    let mut srgb = [r, g, b];
 
     ui.horizontal(|ui| {
         ui.label(format!("{label}:"));
@@ -1740,12 +1740,39 @@ fn edit_palette_color_row(
             }
         }
         if ui
-            .add(egui::DragValue::new(color_idx).range(0..=127))
+            .add(egui::DragValue::new(&mut idx).range(0..=127))
             .changed()
         {
+            *color = Color::Palette(idx);
+            state.preview_led_if_changed(client, preview_target, preview_mode, idx, None);
+            changed = true;
+        }
+        if ui.color_edit_button_srgb(&mut srgb).changed() {
+            *color = Color::Rgb(srgb[0], srgb[1], srgb[2]);
+            let fallback = color.index();
+            state.preview_led_if_changed(
+                client,
+                preview_target,
+                preview_mode,
+                fallback,
+                Some((srgb[0], srgb[1], srgb[2])),
+            );
             changed = true;
         }
     });
+
+    if let Color::Rgb(cr, cg, cb) = *color {
+        let model = state.effective_device_model();
+        let note = if model.has_rgb_sysex() {
+            format!("#{cr:02X}{cg:02X}{cb:02X} (native MK4 24-bit RGB)")
+        } else {
+            format!(
+                "#{cr:02X}{cg:02X}{cb:02X} (MK3 uses nearest palette #{})",
+                color.index()
+            )
+        };
+        ui.label(egui::RichText::new(note).small().weak());
+    }
 
     if state.palette_picker_open == Some(slot) {
         ui.group(|ui| {
@@ -1758,13 +1785,14 @@ fn edit_palette_color_row(
 
             for row in 0..8u8 {
                 for col in 0..16u8 {
-                    let idx = row * 16 + col;
+                    let pal_idx = row * 16 + col;
                     let x = grid_rect.min.x + f32::from(col) * (cell + gap);
                     let y = grid_rect.min.y + f32::from(row) * (cell + gap);
                     let rct = egui::Rect::from_min_size(egui::pos2(x, y), Vec2::splat(cell));
-                    let resp = ui.interact(rct, ui.id().with(("pal", slot, idx)), Sense::click());
-                    let (pr, pg, pb) = palette_rgb(idx);
-                    let selected = *color_idx == idx;
+                    let resp =
+                        ui.interact(rct, ui.id().with(("pal", slot, pal_idx)), Sense::click());
+                    let (pr, pg, pb) = palette_rgb(pal_idx);
+                    let selected = *color == Color::Palette(pal_idx);
                     painter.rect(
                         rct,
                         CornerRadius::same(2),
@@ -1778,14 +1806,20 @@ fn edit_palette_color_row(
                     );
 
                     if resp.hovered() {
-                        state.preview_led_if_changed(client, preview_target, preview_mode, idx);
+                        state.preview_led_if_changed(
+                            client,
+                            preview_target,
+                            preview_mode,
+                            pal_idx,
+                            None,
+                        );
                     }
                     if resp.clicked() {
-                        *color_idx = idx;
+                        *color = Color::Palette(pal_idx);
                         changed = true;
                         state.close_palette_picker(client);
                     }
-                    resp.on_hover_text(format!("Palette #{idx} RGB({pr}, {pg}, {pb})"));
+                    resp.on_hover_text(format!("Palette #{pal_idx} RGB({pr}, {pg}, {pb})"));
                 }
             }
         });

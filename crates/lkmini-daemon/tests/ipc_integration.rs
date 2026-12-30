@@ -206,8 +206,8 @@ fn ipc_full_state_select_bank_apply_config_and_stale_socket_cleanup() {
                     note: 42,
                     velocity_mode: VelocityMode::Passthrough,
                     fixed_velocity: 100,
-                    color_idle: Color(37),
-                    color_active: Color(3),
+                    color_idle: Color::Palette(37),
+                    color_active: Color::Palette(3),
                 },
             }],
         });

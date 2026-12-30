@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use crate::device::{DeviceModel, DeviceModelSetting};
 use crate::error::{DaemonError, Result};
 use crate::ipc::atomic_write_config;
+use crate::palette::{format_hex_rgb, nearest_palette_index, palette_rgb, parse_hex_rgb};
 use crate::protocol::{
-    named_palette_color, ButtonAddress, ButtonMap, ControlButton, FaderMode, LedMode, PotMode,
-    FADER_COUNT, MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
+    named_palette_color, ButtonAddress, ButtonMap, ControlButton, FaderMode, LedMode, LedState,
+    PadLayout, PotMode, FADER_COUNT, MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
 };
 
 /// Bundled REAPER (`Default.ReaperOSC`) starter configuration.
@@ -61,15 +62,74 @@ pub fn default_config_path() -> PathBuf {
     PathBuf::from("config.toml")
 }
 
-/// Launchkey palette color (`0..=127`), deserializable from an integer or a color name
-/// (e.g. `21`, `"green"`, `"red"`, `"amber"`, `"off"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-pub struct Color(pub u8);
+/// Launchkey LED color: either a 128-entry palette index/name (`21`, `"green"`) or a
+/// 24-bit RGB hex string (`"#FF8040"`). On MK4, custom RGB values emit native RGB SysEx;
+/// on MK3, they automatically map to the closest Launchkey palette index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    Palette(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Self::Palette(0)
+    }
+}
 
 impl Color {
     #[inline]
-    pub const fn index(self) -> u8 {
-        self.0
+    pub const fn palette(index: u8) -> Self {
+        Self::Palette(index & 0x7F)
+    }
+
+    #[inline]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self::Rgb(r, g, b)
+    }
+
+    #[inline]
+    pub fn index(self) -> u8 {
+        match self {
+            Self::Palette(i) => i & 0x7F,
+            Self::Rgb(r, g, b) => nearest_palette_index(r, g, b),
+        }
+    }
+
+    #[inline]
+    pub const fn to_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Palette(i) => palette_rgb(i),
+            Self::Rgb(r, g, b) => (r, g, b),
+        }
+    }
+
+    #[inline]
+    pub const fn custom_rgb(self) -> Option<(u8, u8, u8)> {
+        match self {
+            Self::Palette(_) => None,
+            Self::Rgb(r, g, b) => Some((r, g, b)),
+        }
+    }
+
+    #[inline]
+    pub fn to_led_state(self, mode: LedMode) -> LedState {
+        match self {
+            Self::Palette(i) => LedState::new(mode, i),
+            Self::Rgb(r, g, b) => LedState::rgb(mode, r, g, b),
+        }
+    }
+}
+
+impl Serialize for Color {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match *self {
+            Self::Palette(idx) => serializer.serialize_u8(idx & 0x7F),
+            Self::Rgb(r, g, b) => serializer.serialize_str(&format_hex_rgb(r, g, b)),
+        }
     }
 }
 
@@ -84,7 +144,7 @@ impl<'de> Deserialize<'de> for Color {
             type Value = Color;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a palette index (0..=127) or a named Launchkey color")
+                f.write_str("a palette index (0..=127), a named Launchkey color, or #RRGGBB hex")
             }
 
             fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
@@ -92,7 +152,7 @@ impl<'de> Deserialize<'de> for Color {
                 E: de::Error,
             {
                 if v <= 127 {
-                    Ok(Color(v as u8))
+                    Ok(Color::Palette(v as u8))
                 } else {
                     Err(E::custom(format!("color index {v} exceeds 127")))
                 }
@@ -103,7 +163,7 @@ impl<'de> Deserialize<'de> for Color {
                 E: de::Error,
             {
                 if (0..=127).contains(&v) {
-                    Ok(Color(v as u8))
+                    Ok(Color::Palette(v as u8))
                 } else {
                     Err(E::custom(format!("color index {v} out of range 0..=127")))
                 }
@@ -113,8 +173,13 @@ impl<'de> Deserialize<'de> for Color {
             where
                 E: de::Error,
             {
+                if v.trim_start().starts_with('#') {
+                    return parse_hex_rgb(v)
+                        .map(|(r, g, b)| Color::Rgb(r, g, b))
+                        .ok_or_else(|| E::custom(format!("invalid hex RGB color '{v}'")));
+                }
                 named_palette_color(v)
-                    .map(Color)
+                    .map(Color::Palette)
                     .ok_or_else(|| E::custom(format!("unknown color name '{v}'")))
             }
         }
@@ -149,6 +214,7 @@ impl Config {
             ProfileConfig {
                 default_bank: Some("bank_1".to_string()),
                 default_pot_mode: PotMode::Device,
+                default_pad_layout: PadLayout::Session,
                 banks: vec![PadBankConfig {
                     name: "bank_1".to_string(),
                     pads: Vec::new(),
@@ -653,6 +719,9 @@ pub struct MidiConfig {
     /// Forward MIDI clock (`0xF8`/`0xFA`/`0xFB`/`0xFC`) from virtual input to hardware Port 2.
     #[serde(default = "default_true")]
     pub forward_clock: bool,
+    /// Forward pad polyphonic aftertouch (`0xA0`) and channel pressure (`0xD0`) to virtual output.
+    #[serde(default = "default_true")]
+    pub forward_aftertouch: bool,
     /// Optional overrides for Port 2 control button `(channel, cc)` addresses.
     #[serde(default)]
     pub button_overrides: BTreeMap<ControlButton, ButtonOverrideConfig>,
@@ -670,6 +739,7 @@ impl Default for MidiConfig {
             virtual_in_name: default_virtual_in_name(),
             poll_interval_ms: default_poll_interval_ms(),
             forward_clock: true,
+            forward_aftertouch: true,
             button_overrides: BTreeMap::new(),
         }
     }
@@ -718,6 +788,8 @@ pub struct ProfileConfig {
     pub default_bank: Option<String>,
     #[serde(default)]
     pub default_pot_mode: PotMode,
+    #[serde(default)]
+    pub default_pad_layout: PadLayout,
     #[serde(default)]
     pub banks: Vec<PadBankConfig>,
     #[serde(default)]
@@ -1210,7 +1282,7 @@ const fn default_cc_on() -> u8 {
 }
 
 const fn default_active_color() -> Color {
-    Color(21) // bright green
+    Color::Palette(21) // bright green
 }
 
 const fn default_osc_max() -> f32 {
@@ -1420,5 +1492,40 @@ relative_step_size = 0.0
 name = "b1"
 "#;
         assert!(Config::parse_str(bad_step, Path::new("bad_step.toml")).is_err());
+    }
+
+    #[test]
+    fn custom_hex_rgb_color_roundtrips_and_maps_to_palette() {
+        let toml = r##"
+[midi]
+device_model = "mk3_full"
+forward_aftertouch = false
+
+[profiles.p1]
+default_pad_layout = "drum"
+
+[[profiles.p1.banks]]
+name = "b1"
+
+[[profiles.p1.banks.pads]]
+pad = 0
+type = "note"
+channel = 10
+note = 36
+color_idle = "#FF0000"
+color_active = 21
+"##;
+        let cfg = Config::parse_str(toml, Path::new("rgb.toml")).expect("valid rgb config");
+        assert!(!cfg.midi.forward_aftertouch);
+        assert_eq!(cfg.profiles["p1"].default_pad_layout, PadLayout::Drum);
+        let (idle, active) = cfg.profiles["p1"].banks[0].pads[0].action.colors();
+        assert_eq!(idle, Color::Rgb(255, 0, 0));
+        assert_eq!(idle.index(), 72);
+        assert_eq!(active, Color::Palette(21));
+
+        let serialized = toml::to_string(&cfg).expect("serialize");
+        assert!(serialized.contains("\"#FF0000\""));
+        let reparsed = Config::parse_str(&serialized, Path::new("re.toml")).expect("reparse");
+        assert_eq!(reparsed, cfg);
     }
 }

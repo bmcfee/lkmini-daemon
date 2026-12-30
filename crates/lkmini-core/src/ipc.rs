@@ -8,7 +8,8 @@ use crate::config::Config;
 use crate::device::DeviceModel;
 use crate::error::{DaemonError, Result};
 use crate::protocol::{
-    ControlButton, FaderMode, LedMode, LedTarget, PotMode, FADER_COUNT, PAD_COUNT, POT_COUNT,
+    ControlButton, FaderMode, LedMode, LedTarget, PadLayout, PotMode, FADER_COUNT, PAD_COUNT,
+    POT_COUNT,
 };
 
 /// Current NDJSON IPC wire protocol version.
@@ -69,8 +70,12 @@ pub enum DaemonToGui {
         active_pot_mode: PotMode,
         #[serde(default)]
         active_fader_mode: FaderMode,
+        #[serde(default)]
+        active_pad_layout: PadLayout,
         shift_held: bool,
         pad_leds: [(LedMode, u8); PAD_COUNT],
+        #[serde(default)]
+        pad_rgb: [Option<(u8, u8, u8)>; PAD_COUNT],
         pad_pressed: [bool; PAD_COUNT],
         pots: [PotTelemetry; POT_COUNT],
         #[serde(default = "default_faders")]
@@ -102,6 +107,8 @@ pub enum DaemonToGui {
         target: LedTarget,
         mode: LedMode,
         color: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rgb: Option<(u8, u8, u8)>,
     },
     ModeChanged {
         active_profile: String,
@@ -109,6 +116,8 @@ pub enum DaemonToGui {
         active_pot_mode: PotMode,
         #[serde(default)]
         active_fader_mode: FaderMode,
+        #[serde(default)]
+        active_pad_layout: PadLayout,
         shift_held: bool,
     },
     ConfigApplied {
@@ -149,10 +158,13 @@ pub enum GuiToDaemon {
     SelectBank(String),
     SelectPotMode(PotMode),
     SelectFaderMode(FaderMode),
+    SelectPadLayout(PadLayout),
     PreviewLed {
         target: LedTarget,
         mode: LedMode,
         color: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rgb: Option<(u8, u8, u8)>,
     },
     ClearLedPreview,
     SimulatePad {
@@ -301,8 +313,10 @@ mod tests {
                 active_bank: "bank_1".to_string(),
                 active_pot_mode: PotMode::Device,
                 active_fader_mode: FaderMode::Volume,
+                active_pad_layout: PadLayout::Session,
                 shift_held: true,
                 pad_leds: [(LedMode::Solid, 21); PAD_COUNT],
+                pad_rgb: [None; PAD_COUNT],
                 pad_pressed: [false; PAD_COUNT],
                 pots,
                 faders,
@@ -349,6 +363,7 @@ mod tests {
                 target: LedTarget::Pad(3),
                 mode: LedMode::Flashing,
                 color: 5,
+                rgb: None,
             },
             DaemonToGui::LedUpdate {
                 target: LedTarget::Button(ButtonAddress {
@@ -357,12 +372,14 @@ mod tests {
                 }),
                 mode: LedMode::Pulsing,
                 color: 45,
+                rgb: Some((24, 56, 255)),
             },
             DaemonToGui::ModeChanged {
                 active_profile: "default".to_string(),
                 active_bank: "bank_1".to_string(),
                 active_pot_mode: PotMode::Volume,
                 active_fader_mode: FaderMode::Custom1,
+                active_pad_layout: PadLayout::Drum,
                 shift_held: false,
             },
             DaemonToGui::ConfigApplied {
@@ -393,10 +410,12 @@ mod tests {
             GuiToDaemon::SelectBank("drums".to_string()),
             GuiToDaemon::SelectPotMode(PotMode::Pan),
             GuiToDaemon::SelectFaderMode(FaderMode::Custom2),
+            GuiToDaemon::SelectPadLayout(PadLayout::Drum),
             GuiToDaemon::PreviewLed {
                 target: LedTarget::Pad(7),
                 mode: LedMode::Solid,
                 color: 13,
+                rgb: Some((255, 220, 0)),
             },
             GuiToDaemon::ClearLedPreview,
             GuiToDaemon::SimulatePad {

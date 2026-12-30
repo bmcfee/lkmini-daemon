@@ -4,9 +4,10 @@ use lkmini_core::config::{
 use lkmini_core::device::DeviceModel;
 use lkmini_core::error::Result;
 use lkmini_core::ipc::{atomic_write_config, DaemonToGui, GuiToDaemon, PotTelemetry};
+use lkmini_core::palette::palette_rgb;
 use lkmini_core::protocol::{
-    midi_note_name, ControlButton, FaderMode, LedMode, LedTarget, PotMode, FADER_COUNT, PAD_COUNT,
-    POT_COUNT,
+    midi_note_name, ControlButton, FaderMode, LedMode, LedTarget, PadLayout, PotMode, FADER_COUNT,
+    PAD_COUNT, POT_COUNT,
 };
 use std::path::PathBuf;
 
@@ -20,6 +21,9 @@ pub enum SelectedControl {
     Fader(u8),
     Button(ControlButton),
 }
+
+/// Key identifying the last hardware LED preview request sent to the daemon.
+pub type LedPreviewKey = (LedTarget, LedMode, u8, Option<(u8, u8, u8)>);
 
 /// Pure application state for `lkmini-gui` (unit-testable without a display or daemon).
 pub struct GuiState {
@@ -35,9 +39,11 @@ pub struct GuiState {
     pub active_bank: String,
     pub active_pot_mode: PotMode,
     pub active_fader_mode: FaderMode,
+    pub active_pad_layout: PadLayout,
     pub shift_held: bool,
     pub shift_inspect: bool,
     pub pad_leds: [(LedMode, u8); PAD_COUNT],
+    pub pad_rgb: [Option<(u8, u8, u8)>; PAD_COUNT],
     pub pad_pressed: [bool; PAD_COUNT],
     pub pots: [PotTelemetry; POT_COUNT],
     pub faders: [PotTelemetry; FADER_COUNT],
@@ -48,7 +54,7 @@ pub struct GuiState {
     pub show_settings: bool,
     pub status_banner: Option<(String, bool)>,
     pub preview_active: bool,
-    pub last_previewed: Option<(LedTarget, LedMode, u8)>,
+    pub last_previewed: Option<LedPreviewKey>,
     pub palette_picker_open: Option<PalettePickerSlot>,
     pub simulated_pad_down: Option<u8>,
     pub rename_bank_buf: Option<String>,
@@ -101,19 +107,21 @@ impl GuiState {
         let active_profile = config
             .resolve_initial_profile(None)
             .unwrap_or_else(|_| "default".to_string());
-        let (active_bank, active_pot_mode) = config.profiles.get(&active_profile).map_or_else(
-            || (String::new(), PotMode::Device),
-            |p| {
-                let b_idx = p.initial_bank_index();
-                (
-                    p.banks
-                        .get(b_idx)
-                        .map(|b| b.name.clone())
-                        .unwrap_or_default(),
-                    p.default_pot_mode,
-                )
-            },
-        );
+        let (active_bank, active_pot_mode, active_pad_layout) =
+            config.profiles.get(&active_profile).map_or_else(
+                || (String::new(), PotMode::Device, PadLayout::Session),
+                |p| {
+                    let b_idx = p.initial_bank_index();
+                    (
+                        p.banks
+                            .get(b_idx)
+                            .map(|b| b.name.clone())
+                            .unwrap_or_default(),
+                        p.default_pot_mode,
+                        p.default_pad_layout,
+                    )
+                },
+            );
 
         let offline_preview_model = config
             .midi
@@ -134,9 +142,11 @@ impl GuiState {
             active_bank,
             active_pot_mode,
             active_fader_mode: FaderMode::Volume,
+            active_pad_layout,
             shift_held: false,
             shift_inspect: false,
             pad_leds: [(LedMode::Solid, 0); PAD_COUNT],
+            pad_rgb: [None; PAD_COUNT],
             pad_pressed: [false; PAD_COUNT],
             pots: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
             faders: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
@@ -204,23 +214,25 @@ impl GuiState {
         Ok(())
     }
 
-    /// Send `PreviewLed` only when the hovered `(target, mode, color)` actually changes.
+    /// Send `PreviewLed` only when the hovered `(target, mode, color, rgb)` actually changes.
     pub fn preview_led_if_changed(
         &mut self,
         client: &IpcClient,
         target: LedTarget,
         mode: LedMode,
         color: u8,
+        rgb: Option<(u8, u8, u8)>,
     ) {
         if !self.daemon_connected {
             return;
         }
-        let next = (target, mode, color);
+        let next = (target, mode, color, rgb);
         if self.last_previewed != Some(next) {
             client.send(GuiToDaemon::PreviewLed {
                 target,
                 mode,
                 color,
+                rgb,
             });
             self.last_previewed = Some(next);
             self.preview_active = true;
@@ -389,8 +401,10 @@ impl GuiState {
                 active_bank,
                 active_pot_mode,
                 active_fader_mode,
+                active_pad_layout,
                 shift_held,
                 pad_leds,
+                pad_rgb,
                 pad_pressed,
                 pots,
                 faders,
@@ -409,8 +423,10 @@ impl GuiState {
                 }
                 self.active_pot_mode = active_pot_mode;
                 self.active_fader_mode = active_fader_mode;
+                self.active_pad_layout = active_pad_layout;
                 self.shift_held = shift_held;
                 self.pad_leds = pad_leds;
+                self.pad_rgb = pad_rgb;
                 self.pad_pressed = pad_pressed;
                 self.pots = pots;
                 self.faders = faders;
@@ -484,10 +500,15 @@ impl GuiState {
                 target,
                 mode,
                 color,
+                rgb,
             } => {
                 if let LedTarget::Pad(pad) = target {
-                    if let Some(slot) = self.pad_leds.get_mut(usize::from(pad)) {
+                    let idx = usize::from(pad);
+                    if let Some(slot) = self.pad_leds.get_mut(idx) {
                         *slot = (mode, color);
+                    }
+                    if let Some(rgb_slot) = self.pad_rgb.get_mut(idx) {
+                        *rgb_slot = rgb;
                     }
                 }
             }
@@ -496,12 +517,14 @@ impl GuiState {
                 active_bank,
                 active_pot_mode,
                 active_fader_mode,
+                active_pad_layout,
                 shift_held,
             } => {
                 self.active_profile = active_profile;
                 self.active_bank = active_bank;
                 self.active_pot_mode = active_pot_mode;
                 self.active_fader_mode = active_fader_mode;
+                self.active_pad_layout = active_pad_layout;
                 self.shift_held = shift_held;
                 self.ensure_valid_selection();
                 if !self.daemon_connected {
@@ -547,18 +570,33 @@ impl GuiState {
         if !model.supported_pot_modes().contains(&self.active_pot_mode) {
             self.active_pot_mode = PotMode::Device;
         }
+        if model.has_faders()
+            && !model
+                .supported_fader_modes()
+                .contains(&self.active_fader_mode)
+        {
+            self.active_fader_mode = FaderMode::Volume;
+        }
         if !model.has_faders() && matches!(self.selected, SelectedControl::Fader(_)) {
             self.selected = SelectedControl::Pad(0);
         }
     }
 
-    /// Recompute the 3-line OLED status preview from current local state (used offline).
+    /// Recompute the 3-line display status preview from current local state (used offline).
     pub fn refresh_offline_oled(&mut self) {
         let model = self.effective_device_model();
+        let pot_prefix = if model.has_endless_encoders() {
+            "Enc"
+        } else {
+            "Pot"
+        };
         self.oled_lines = [
             self.active_profile.clone(),
             format!("Bank: {}", self.active_bank),
-            format!("Enc: {}", self.active_pot_mode.display_label_for(model)),
+            format!(
+                "{pot_prefix}: {}",
+                self.active_pot_mode.display_label_for(model)
+            ),
         ];
     }
 
@@ -573,31 +611,34 @@ impl GuiState {
     /// Compute pad LEDs from `draft_config`'s configured `color_idle` (for Offline Mode or live editing).
     pub fn refresh_offline_leds(&mut self) {
         let mut leds = [(LedMode::Solid, 0u8); PAD_COUNT];
+        let mut rgbs = [None; PAD_COUNT];
         if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
             if let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) {
                 for entry in &bank.pads {
                     let idx = usize::from(entry.pad);
                     if idx < PAD_COUNT {
                         let (idle, active) = entry.action.colors();
-                        let color = match &entry.action {
+                        let chosen = match &entry.action {
                             PadAction::BankSelect { target_bank, .. }
                                 if target_bank == &self.active_bank =>
                             {
-                                active.index()
+                                active
                             }
                             PadAction::ProfileSelect { target_profile, .. }
                                 if target_profile == &self.active_profile =>
                             {
-                                active.index()
+                                active
                             }
-                            _ => idle.index(),
+                            _ => idle,
                         };
-                        leds[idx] = (LedMode::Solid, color);
+                        leds[idx] = (LedMode::Solid, chosen.index());
+                        rgbs[idx] = chosen.custom_rgb();
                     }
                 }
             }
         }
         self.pad_leds = leds;
+        self.pad_rgb = rgbs;
     }
 
     /// Effective `(LedMode, color_index)` to render on pad `pad` in the mockup.
@@ -622,11 +663,52 @@ impl GuiState {
                             return (LedMode::Solid, active.index());
                         }
                     }
+                    if let PadAction::ProfileSelect { target_profile, .. } = &entry.action {
+                        if target_profile == &self.active_profile {
+                            return (LedMode::Solid, active.index());
+                        }
+                    }
                     return (LedMode::Solid, idle.index());
                 }
             }
         }
         (LedMode::Solid, 0)
+    }
+
+    /// Effective RGB color to render on pad `pad` in the mockup (supporting 24-bit `#RRGGBB`).
+    pub fn display_pad_rgb(&self, pad: u8) -> (u8, u8, u8) {
+        let idx = usize::from(pad);
+        if idx >= PAD_COUNT {
+            return (0, 0, 0);
+        }
+        if self.daemon_connected && !self.is_dirty() {
+            if let Some(rgb) = self.pad_rgb[idx] {
+                return rgb;
+            }
+            return palette_rgb(self.pad_leds[idx].1);
+        }
+        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
+            if let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) {
+                if let Some(entry) = bank.pads.iter().find(|e| e.pad == pad) {
+                    let (idle, active) = entry.action.colors();
+                    let chosen = if self.pad_pressed[idx]
+                        || matches!(
+                            &entry.action,
+                            PadAction::BankSelect { target_bank, .. } if target_bank == &self.active_bank
+                        )
+                        || matches!(
+                            &entry.action,
+                            PadAction::ProfileSelect { target_profile, .. } if target_profile == &self.active_profile
+                        ) {
+                        active
+                    } else {
+                        idle
+                    };
+                    return chosen.to_rgb();
+                }
+            }
+        }
+        (0, 0, 0)
     }
 
     /// Primary label and compact technical subtitle for pad `pad`.
@@ -796,8 +878,8 @@ mod tests {
                     note: 36,
                     velocity_mode: VelocityMode::Passthrough,
                     fixed_velocity: 100,
-                    color_idle: Color(5),
-                    color_active: Color(21),
+                    color_idle: Color::Palette(5),
+                    color_active: Color::Palette(21),
                 },
             });
         assert!(st.is_dirty());
@@ -873,8 +955,8 @@ mod tests {
             label: None,
             action: PadAction::BankSelect {
                 target_bank: "bank_2".to_string(),
-                color_idle: Color(47),
-                color_active: Color(45),
+                color_idle: Color::Palette(47),
+                color_active: Color::Palette(45),
             },
         });
         profile.pot_banks.push(lkmini_core::config::PotBankConfig {
@@ -896,8 +978,10 @@ mod tests {
             active_bank: "bank_1".to_string(),
             active_pot_mode: PotMode::Device,
             active_fader_mode: FaderMode::Volume,
+            active_pad_layout: PadLayout::Session,
             shift_held: false,
             pad_leds: [(LedMode::Solid, 0); PAD_COUNT],
+            pad_rgb: [None; PAD_COUNT],
             pad_pressed: [false; PAD_COUNT],
             pots: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
             faders: std::array::from_fn(|i| PotTelemetry::empty(i as u8)),
@@ -1011,5 +1095,62 @@ mod tests {
             ],
         });
         assert_eq!(st.oled_lines[1], "Bank: mixer");
+    }
+
+    #[test]
+    fn mk3_full_fader_mode_validation_drum_layout_and_rgb_pads() {
+        let dir = std::env::temp_dir().join(format!("lkmini-gui-mk3full-{}", std::process::id()));
+        let mut st = GuiState::new_offline(dir.join("missing.toml"), false);
+
+        // Switching offline model to Mk3Full updates line 3 prefix to Pot and restricts fader mode if invalid
+        st.offline_preview_model = DeviceModel::Mk3Full;
+        st.active_fader_mode = FaderMode::Custom2;
+        st.ensure_valid_selection();
+        assert_eq!(st.active_fader_mode, FaderMode::Volume);
+        st.refresh_offline_oled();
+        assert_eq!(st.oled_lines[2], "Pot: Device");
+
+        // Offline custom 24-bit RGB pad color renders exact RGB
+        let pads = &mut st
+            .draft_config
+            .profiles
+            .get_mut(&st.active_profile)
+            .unwrap()
+            .banks[0]
+            .pads;
+        pads.retain(|e| e.pad != 2);
+        pads.push(PadEntry {
+            pad: 2,
+            label: Some("CustomRGB".to_string()),
+            action: PadAction::Note {
+                channel: 1,
+                note: 60,
+                velocity_mode: VelocityMode::Passthrough,
+                fixed_velocity: 100,
+                color_idle: lkmini_core::config::Color::Rgb(12, 34, 56),
+                color_active: lkmini_core::config::Color::Palette(21),
+            },
+        });
+        assert_eq!(st.display_pad_rgb(2), (12, 34, 56));
+
+        // Live ModeChanged + LedUpdate syncs PadLayout::Drum and 24-bit RGB override
+        st.daemon_connected = true;
+        st.committed_config = st.draft_config.clone();
+        st.apply_daemon_message(DaemonToGui::ModeChanged {
+            active_profile: st.active_profile.clone(),
+            active_bank: st.active_bank.clone(),
+            active_pot_mode: PotMode::Device,
+            active_fader_mode: FaderMode::SendA,
+            active_pad_layout: PadLayout::Drum,
+            shift_held: false,
+        });
+        assert_eq!(st.active_pad_layout, PadLayout::Drum);
+        st.apply_daemon_message(DaemonToGui::LedUpdate {
+            target: LedTarget::Pad(2),
+            mode: LedMode::Solid,
+            color: 5,
+            rgb: Some((200, 100, 50)),
+        });
+        assert_eq!(st.display_pad_rgb(2), (200, 100, 50));
     }
 }

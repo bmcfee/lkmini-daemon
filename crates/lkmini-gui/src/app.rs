@@ -2,7 +2,7 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 use lkmini_core::config::{Config, PadBankConfig, ProfileConfig};
 use lkmini_core::device::{DeviceModel, DeviceModelSetting};
 use lkmini_core::ipc::GuiToDaemon;
-use lkmini_core::protocol::{FaderMode, PotMode};
+use lkmini_core::protocol::{PadLayout, PotMode};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -175,6 +175,7 @@ impl LkminiGuiApp {
                         ProfileConfig {
                             default_bank: Some("bank_1".to_string()),
                             default_pot_mode: PotMode::Device,
+                            default_pad_layout: PadLayout::Session,
                             banks: vec![PadBankConfig {
                                 name: "bank_1".to_string(),
                                 pads: Vec::new(),
@@ -372,10 +373,10 @@ impl LkminiGuiApp {
                 if model.has_faders() {
                     ui.separator();
                     ui.label(RichText::new("Fader Mode:").strong());
-                    for mode in FaderMode::ALL {
+                    for &mode in model.supported_fader_modes() {
                         let selected = self.state.active_fader_mode == mode;
                         if ui
-                            .selectable_label(selected, mode.display_label())
+                            .selectable_label(selected, mode.display_label_for(model))
                             .clicked()
                             && !selected
                         {
@@ -383,6 +384,18 @@ impl LkminiGuiApp {
                             if self.state.daemon_connected {
                                 self.client.send(GuiToDaemon::SelectFaderMode(mode));
                             }
+                        }
+                    }
+                }
+
+                ui.separator();
+                ui.label(RichText::new("Pad Layout:").strong());
+                for (layout, lbl) in [(PadLayout::Session, "Session"), (PadLayout::Drum, "Drum")] {
+                    let selected = self.state.active_pad_layout == layout;
+                    if ui.selectable_label(selected, lbl).clicked() && !selected {
+                        self.state.active_pad_layout = layout;
+                        if self.state.daemon_connected {
+                            self.client.send(GuiToDaemon::SelectPadLayout(layout));
                         }
                     }
                 }

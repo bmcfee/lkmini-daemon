@@ -46,6 +46,10 @@ pub fn show_hardware_mockup(ui: &mut egui::Ui, state: &mut GuiState, client: &Ip
 
     match model {
         DeviceModel::MiniMk3 => draw_mk3_chassis(ui, &painter, inner, state, client),
+        DeviceModel::Mk3Compact => draw_mk3_compact_chassis(ui, &painter, inner, state, client),
+        DeviceModel::Mk3Full | DeviceModel::Mk3Full88 => {
+            draw_mk3_full_chassis(ui, &painter, inner, state, client);
+        }
         DeviceModel::MiniMk4 => draw_mini_mk4_chassis(ui, &painter, inner, state, client),
         DeviceModel::Mk4Compact => draw_mk4_compact_chassis(ui, &painter, inner, state, client),
         DeviceModel::Mk4Full => draw_mk4_full_chassis(ui, &painter, inner, state, client),
@@ -250,12 +254,121 @@ fn draw_mk4_full_chassis(
     draw_fader_mixer_strip(ui, painter, lower_rect, state, client);
 }
 
+fn draw_mk3_compact_chassis(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    inner: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    draw_mk3_upper_section(ui, painter, inner, state, client);
+}
+
+fn draw_mk3_full_chassis(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    inner: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    let split_gap = 12.0;
+    let upper_h = (inner.height() * 0.56).clamp(195.0, 270.0);
+    let upper_rect = Rect::from_min_size(inner.min, Vec2::new(inner.width(), upper_h));
+    let lower_rect = Rect::from_min_size(
+        Pos2::new(inner.min.x, upper_rect.max.y + split_gap),
+        Vec2::new(
+            inner.width(),
+            (inner.max.y - (upper_rect.max.y + split_gap)).max(115.0),
+        ),
+    );
+
+    draw_mk3_upper_section(ui, painter, upper_rect, state, client);
+    draw_fader_mixer_strip(ui, painter, lower_rect, state, client);
+}
+
+fn draw_mk3_upper_section(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+) {
+    let right_rows: [(ControlButton, &str, ControlButton, &str); 6] = [
+        (
+            ControlButton::DeviceSelect,
+            "Dev Sel",
+            ControlButton::DeviceLock,
+            "Dev Lck",
+        ),
+        (
+            ControlButton::SceneLaunch,
+            "Scene >",
+            ControlButton::StopSoloMute,
+            "Func",
+        ),
+        (
+            ControlButton::CaptureMidi,
+            "Capture",
+            ControlButton::Undo,
+            "Undo",
+        ),
+        (
+            ControlButton::Quantise,
+            "Quant",
+            ControlButton::Metronome,
+            "Metro",
+        ),
+        (ControlButton::Stop, "Stop", ControlButton::Loop, "Loop"),
+        (ControlButton::Play, "Play", ControlButton::Record, "Rec"),
+    ];
+    draw_full_upper_section(ui, painter, rect, state, client, &right_rows);
+}
+
 fn draw_mk4_upper_section(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     rect: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+) {
+    let right_rows: [(ControlButton, &str, ControlButton, &str); 6] = [
+        (
+            ControlButton::EncoderUp,
+            "Enc ^",
+            ControlButton::EncoderDown,
+            "Enc v",
+        ),
+        (
+            ControlButton::SceneLaunch,
+            "Scene >",
+            ControlButton::StopSoloMute,
+            "Func",
+        ),
+        (
+            ControlButton::CaptureMidi,
+            "Capture",
+            ControlButton::Undo,
+            "Undo",
+        ),
+        (
+            ControlButton::Quantise,
+            "Quant",
+            ControlButton::Metronome,
+            "Metro",
+        ),
+        (ControlButton::Stop, "Stop", ControlButton::Loop, "Loop"),
+        (ControlButton::Play, "Play", ControlButton::Record, "Rec"),
+    ];
+    draw_full_upper_section(ui, painter, rect, state, client, &right_rows);
+}
+
+fn draw_full_upper_section(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &mut GuiState,
+    client: &IpcClient,
+    right_rows: &[(ControlButton, &str, ControlButton, &str); 6],
 ) {
     let left_w = (rect.width() * 0.16).clamp(112.0, 146.0);
     let right_w = (rect.width() * 0.18).clamp(124.0, 162.0);
@@ -274,7 +387,7 @@ fn draw_mk4_upper_section(
         Vec2::new(right_w, rect.height()),
     );
 
-    // Left: OLED + Shift + Track </> + Pitch/Mod wheels
+    // Left: OLED/LCD + Shift + Track </> + Pitch/Mod wheels
     let oled_h = 54.0;
     let oled_rect = Rect::from_min_size(left_rect.min, Vec2::new(left_w, oled_h));
     draw_oled_widget(painter, oled_rect, state);
@@ -327,42 +440,14 @@ fn draw_mk4_upper_section(
     let wheel_h = (left_rect.max.y - wheel_top - 12.0).max(40.0);
     draw_touch_strips(painter, left_rect.min.x, wheel_top, left_w, wheel_h, false);
 
-    // Center: 8 Encoders + Pad ^/v on left of 2x8 Pads
+    // Center: 8 Pots/Encoders + Pad ^/v on left of 2x8 Pads
     draw_center_pots_and_pads(ui, painter, center_rect, state, client, true);
 
-    // Right: Enc ^/v + Scene/Func + 2x2 Workflow + 2x2 Transport
+    // Right: 6x2 Control Button grid
     let rw_half = (right_w - 6.0) * 0.5;
-    let six_rows: [(ControlButton, &str, ControlButton, &str); 6] = [
-        (
-            ControlButton::EncoderUp,
-            "Enc ^",
-            ControlButton::EncoderDown,
-            "Enc v",
-        ),
-        (
-            ControlButton::SceneLaunch,
-            "Scene >",
-            ControlButton::StopSoloMute,
-            "Func",
-        ),
-        (
-            ControlButton::CaptureMidi,
-            "Capture",
-            ControlButton::Undo,
-            "Undo",
-        ),
-        (
-            ControlButton::Quantise,
-            "Quant",
-            ControlButton::Metronome,
-            "Metro",
-        ),
-        (ControlButton::Stop, "Stop", ControlButton::Loop, "Loop"),
-        (ControlButton::Play, "Play", ControlButton::Record, "Rec"),
-    ];
     let r_gap = 5.0;
     let r_h = (right_rect.height() - r_gap * 5.0) / 6.0;
-    for (idx, (b_l, l_lbl, b_r, r_lbl)) in six_rows.iter().enumerate() {
+    for (idx, (b_l, l_lbl, b_r, r_lbl)) in right_rows.iter().enumerate() {
         let y = right_rect.min.y + (idx as f32) * (r_h + r_gap);
         draw_control_button(
             ui,
@@ -558,8 +643,15 @@ fn draw_oled_widget(painter: &egui::Painter, rect: Rect, state: &GuiState) {
         Stroke::new(1.2_f32, Color32::from_rgb(66, 82, 102)),
         egui::StrokeKind::Inside,
     );
-    let line_h = rect.height() / 3.0;
-    for (idx, line) in state.oled_lines.iter().enumerate() {
+    let model = state.effective_device_model();
+    let is_lcd = model.has_mk3_lcd();
+    let visible_lines: &[String] = if is_lcd {
+        &state.oled_lines[..2]
+    } else {
+        &state.oled_lines
+    };
+    let line_h = rect.height() / visible_lines.len() as f32;
+    for (idx, line) in visible_lines.iter().enumerate() {
         let color = if idx == 0 {
             Color32::from_rgb(130, 224, 255)
         } else {
@@ -574,6 +666,13 @@ fn draw_oled_widget(painter: &egui::Painter, rect: Rect, state: &GuiState) {
             color,
         );
     }
+    painter.text(
+        Pos2::new(rect.max.x - 4.0, rect.max.y - 3.0),
+        Align2::RIGHT_BOTTOM,
+        if is_lcd { "2x16 LCD" } else { "OLED" },
+        FontId::proportional(7.5),
+        Color32::from_rgb(110, 125, 145),
+    );
 }
 
 fn draw_shift_button(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, state: &mut GuiState) {
@@ -976,8 +1075,8 @@ fn draw_rgb_pad(
         }
     }
 
-    let (led_mode, color_idx) = state.display_pad_led(pad);
-    let (r, g, b) = palette_rgb(color_idx);
+    let (led_mode, _) = state.display_pad_led(pad);
+    let (r, g, b) = state.display_pad_rgb(pad);
 
     let (animated, brightness) = match led_mode {
         LedMode::Solid => (false, 1.0_f32),
@@ -992,7 +1091,7 @@ fn draw_rgb_pad(
     };
 
     let pressed = state.pad_pressed[usize::from(pad)];
-    let fill_rgb = if color_idx == 0 {
+    let fill_rgb = if r == 0 && g == 0 && b == 0 {
         if pressed {
             (72, 78, 92)
         } else {

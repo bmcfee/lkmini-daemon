@@ -145,10 +145,50 @@ pub const PALETTE_RGB: [(u8, u8, u8); 128] = [
     (108, 36, 0),    // 127 Burnt orange
 ];
 
-/// Look up the approximate RGB triple for a Launchkey MK3 palette index (`0..=127`).
+/// Look up the approximate RGB triple for a Launchkey palette index (`0..=127`).
 #[inline]
 pub const fn palette_rgb(index: u8) -> (u8, u8, u8) {
     PALETTE_RGB[(index & 0x7F) as usize]
+}
+
+/// Find the closest Launchkey palette index (`0..=127`) for an arbitrary 24-bit RGB color.
+pub fn nearest_palette_index(r: u8, g: u8, b: u8) -> u8 {
+    if r == 0 && g == 0 && b == 0 {
+        return 0;
+    }
+    let mut best_idx = 1u8;
+    let mut best_dist = i32::MAX;
+    for (idx, &(pr, pg, pb)) in PALETTE_RGB.iter().enumerate().skip(1) {
+        let dr = i32::from(r) - i32::from(pr);
+        let dg = i32::from(g) - i32::from(pg);
+        let db = i32::from(b) - i32::from(pb);
+        let dist = dr * dr + dg * dg + db * db;
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx as u8;
+            if dist == 0 {
+                break;
+            }
+        }
+    }
+    best_idx
+}
+
+/// Parse a `#RRGGBB` or `RRGGBB` hex color string into `(r, g, b)`.
+pub fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+/// Format an `(r, g, b)` triple as `#RRGGBB`.
+pub fn format_hex_rgb(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 /// Compute WCAG relative luminance in `[0.0, 1.0]` for an sRGB color.
@@ -193,5 +233,20 @@ mod tests {
         assert_eq!(contrasting_text_rgb((255, 255, 255)), (16, 18, 22));
         assert_eq!(contrasting_text_rgb(palette_rgb(13)), (16, 18, 22)); // bright yellow
         assert_eq!(contrasting_text_rgb(palette_rgb(47)), (244, 246, 250)); // dim blue
+    }
+
+    #[test]
+    fn nearest_palette_and_hex_rgb_helpers() {
+        assert_eq!(nearest_palette_index(0, 0, 0), 0);
+        assert_eq!(nearest_palette_index(255, 255, 255), 3);
+        assert_eq!(nearest_palette_index(255, 0, 0), 72);
+        assert_eq!(nearest_palette_index(0, 255, 0), 87);
+        assert_eq!(nearest_palette_index(0, 0, 255), 67); // exact (0,24,255) = 67
+
+        assert_eq!(parse_hex_rgb("#FF8040"), Some((255, 128, 64)));
+        assert_eq!(parse_hex_rgb("00ff10"), Some((0, 255, 16)));
+        assert_eq!(parse_hex_rgb("#12345"), None);
+        assert_eq!(parse_hex_rgb("#GGGGGG"), None);
+        assert_eq!(format_hex_rgb(0x1A, 0x2B, 0x03), "#1A2B03");
     }
 }

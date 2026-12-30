@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::device::DeviceModel;
-use crate::palette::{palette_rgb, relative_luminance};
+use crate::palette::{nearest_palette_index, palette_rgb, relative_luminance};
 
 /// MIDI Channel 16 (0-indexed) used for DAW control messages.
 pub const DAW_CHANNEL: u8 = 15;
@@ -25,6 +25,13 @@ pub const DAW_MODE_EXIT: [u8; 3] = [0x9F, 0x0C, 0x00];
 pub const CC_PAD_LAYOUT: u8 = 0x03;
 /// CC number on Ch 16 to select or report pot mode (MK3).
 pub const CC_POT_MODE: u8 = 0x09;
+/// CC number on Ch 16 to select or report fader mode (MK3 49/61/88).
+pub const CC_FADER_LAYOUT_MK3: u8 = 0x0A; // 10
+
+/// First CC number for MK3 49/61/88 faders 1..=9 (Ch 16, CC 53..=61).
+pub const MK3_FADER_CC_START: u8 = 53;
+/// Last CC number for MK3 49/61/88 faders 1..=9 (Ch 16, CC 53..=61).
+pub const MK3_FADER_CC_END: u8 = 61;
 
 /// MIDI Channel 7 (0-indexed `6`, status `0xB6`) used for MK4 mode reports, Shift, and feature controls.
 pub const MK4_FEATURE_CHANNEL: u8 = 6;
@@ -38,8 +45,16 @@ pub const MK4_CC_FADER_MODE: u8 = 0x1F; // 31
 pub const MK4_CC_SHIFT: u8 = 0x3F; // 63
 /// Secondary CC number on Ch 7 (`0xB6`) reported by MK4 Shift in some firmware revisions.
 pub const MK4_CC_SHIFT_SECONDARY: u8 = 0x48; // 72
+/// CC number on Ch 7 (`0xB6`) to enable/disable DAW control over MK4 Drum mode pads.
+pub const MK4_CC_DAW_DRUM_MODE: u8 = 0x54; // 84
+/// Enable DAW control of Drum mode pads on MK4 (`[0xB6, 0x54, 0x01]`).
+pub const MK4_DAW_DRUM_ENABLE: [u8; 3] = [0xB6, 0x54, 0x01];
+/// Disable DAW control of Drum mode pads on MK4 (`[0xB6, 0x54, 0x00]`).
+pub const MK4_DAW_DRUM_DISABLE: [u8; 3] = [0xB6, 0x54, 0x00];
 /// MIDI Channel 4 (0-indexed `3`, status `0xB3`) used for MK4 monochrome button LED brightness.
 pub const MK4_MONO_LED_CHANNEL: u8 = 3;
+/// MIDI Channel 10 (0-indexed `9`) used for DAW Drum layout notes and LEDs.
+pub const DRUM_CHANNEL: u8 = 9;
 
 /// First CC number for rotary pots 1..=8 in DAW modes (Ch 16, CC 21..=28).
 pub const POT_CC_START: u8 = 0x15; // 21
@@ -71,6 +86,12 @@ pub const SESSION_TOP_ROW_END: u8 = 0x67;
 /// Session pad bottom row (pads 8..=15) note range: 112..=119 (`0x70..=0x77`).
 pub const SESSION_BOTTOM_ROW_START: u8 = 0x70;
 pub const SESSION_BOTTOM_ROW_END: u8 = 0x77;
+
+/// Drum layout note numbers ordered by pad index `0..=15` (top row 0..=7, bottom row 8..=15).
+pub const DRUM_PAD_NOTES: [u8; PAD_COUNT] = [
+    40, 41, 42, 43, 48, 49, 50, 51, // top row (pads 0..=7)
+    36, 37, 38, 39, 44, 45, 46, 47, // bottom row (pads 8..=15)
+];
 
 /// MIDI System Realtime clock messages.
 pub const MIDI_CLOCK: u8 = 0xF8;
@@ -169,6 +190,8 @@ pub enum ControlButton {
     PadDown,
     EncoderUp,
     EncoderDown,
+    DeviceSelect,
+    DeviceLock,
     #[serde(rename = "fader_button_1")]
     FaderButton1,
     #[serde(rename = "fader_button_2")]
@@ -223,6 +246,8 @@ impl fmt::Display for ControlButton {
             Self::PadDown => "pad_down",
             Self::EncoderUp => "encoder_up",
             Self::EncoderDown => "encoder_down",
+            Self::DeviceSelect => "device_select",
+            Self::DeviceLock => "device_lock",
             Self::FaderButton1 => "fader_button_1",
             Self::FaderButton2 => "fader_button_2",
             Self::FaderButton3 => "fader_button_3",
@@ -310,6 +335,166 @@ impl ButtonMap {
                 ];
                 for (btn, addr, kind) in entries {
                     map.insert_with_kind(btn, addr, kind);
+                }
+                map.by_addr.insert(
+                    ButtonAddress {
+                        channel: 0,
+                        cc: 108,
+                    },
+                    ControlButton::Shift,
+                );
+            }
+            DeviceModel::Mk3Compact | DeviceModel::Mk3Full | DeviceModel::Mk3Full88 => {
+                let entries = [
+                    (
+                        ControlButton::Shift,
+                        ButtonAddress {
+                            channel: 0,
+                            cc: 108,
+                        },
+                        ButtonLedKind::None,
+                    ),
+                    (ControlButton::Play, BTN_PLAY, ButtonLedKind::DirectChannel),
+                    (
+                        ControlButton::Record,
+                        BTN_RECORD,
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::Stop,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 116,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::Loop,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 118,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::CaptureMidi,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 74,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::Quantise,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 75,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::Metronome,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 76,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::Undo,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 77,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::TrackLeft,
+                        BTN_TRACK_LEFT,
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::TrackRight,
+                        BTN_TRACK_RIGHT,
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::SceneLaunch,
+                        BTN_SCENE_LAUNCH,
+                        ButtonLedKind::Rgb,
+                    ),
+                    (
+                        ControlButton::StopSoloMute,
+                        BTN_STOP_SOLO_MUTE,
+                        ButtonLedKind::Rgb,
+                    ),
+                    (
+                        ControlButton::PadUp,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 106,
+                        },
+                        ButtonLedKind::Rgb,
+                    ),
+                    (
+                        ControlButton::PadDown,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 107,
+                        },
+                        ButtonLedKind::Rgb,
+                    ),
+                    (
+                        ControlButton::DeviceSelect,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 51,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::DeviceLock,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 52,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::ShiftSceneUp,
+                        BTN_SHIFT_SCENE_UP,
+                        ButtonLedKind::DirectChannel,
+                    ),
+                    (
+                        ControlButton::ShiftSceneDown,
+                        BTN_SHIFT_SCENE_DOWN,
+                        ButtonLedKind::DirectChannel,
+                    ),
+                ];
+                for (btn, addr, kind) in entries {
+                    map.insert_with_kind(btn, addr, kind);
+                }
+                map.by_addr.insert(BTN_SHIFT, ControlButton::Shift);
+
+                if matches!(model, DeviceModel::Mk3Full | DeviceModel::Mk3Full88) {
+                    for (idx, btn) in ControlButton::FADER_BUTTONS.iter().enumerate() {
+                        map.insert_with_kind(
+                            *btn,
+                            ButtonAddress {
+                                channel: 15,
+                                cc: 37 + idx as u8,
+                            },
+                            ButtonLedKind::Rgb,
+                        );
+                    }
+                    map.insert_with_kind(
+                        ControlButton::FaderButtonMode,
+                        ButtonAddress {
+                            channel: 15,
+                            cc: 45,
+                        },
+                        ButtonLedKind::DirectChannel,
+                    );
                 }
             }
             DeviceModel::MiniMk4 => {
@@ -629,12 +814,13 @@ impl ButtonMap {
 }
 
 /// Hardware pad layout mode (`[0xBF, 0x03, mode]` on MK3; `[0xB6, 0x1D, mode]` on MK4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum PadLayout {
     Custom = 0x00,
     Drum = 0x01,
+    #[default]
     Session = 0x02,
 }
 
@@ -841,7 +1027,7 @@ impl fmt::Display for PotMode {
     }
 }
 
-/// Hardware fader mode for Launchkey MK4 49/61/88 (`[0xB6, 0x1F, mode]`).
+/// Hardware fader mode for Launchkey MK3 49/61/88 and MK4 49/61/88.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -849,7 +1035,13 @@ impl fmt::Display for PotMode {
 pub enum FaderMode {
     #[default]
     Volume,
-    #[serde(rename = "custom_1")]
+    #[serde(alias = "plugin")]
+    Device,
+    Pan,
+    #[serde(alias = "sends")]
+    SendA,
+    SendB,
+    #[serde(rename = "custom_1", alias = "custom")]
     Custom1,
     #[serde(rename = "custom_2")]
     Custom2,
@@ -860,7 +1052,16 @@ pub enum FaderMode {
 }
 
 impl FaderMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL_MK3: [Self; 6] = [
+        Self::Custom1,
+        Self::Volume,
+        Self::Device,
+        Self::Pan,
+        Self::SendA,
+        Self::SendB,
+    ];
+
+    pub const ALL_MK4: [Self; 5] = [
         Self::Volume,
         Self::Custom1,
         Self::Custom2,
@@ -868,13 +1069,40 @@ impl FaderMode {
         Self::Custom4,
     ];
 
-    pub const fn to_mk4_byte(self) -> u8 {
+    pub const ALL: [Self; 5] = Self::ALL_MK4;
+
+    pub const fn to_mk3_byte(self) -> Option<u8> {
         match self {
-            Self::Volume => 0x01,
-            Self::Custom1 => 0x06,
-            Self::Custom2 => 0x07,
-            Self::Custom3 => 0x08,
-            Self::Custom4 => 0x09,
+            Self::Custom1 => Some(0x00),
+            Self::Volume => Some(0x01),
+            Self::Device => Some(0x02),
+            Self::Pan => Some(0x03),
+            Self::SendA => Some(0x04),
+            Self::SendB => Some(0x05),
+            Self::Custom2 | Self::Custom3 | Self::Custom4 => None,
+        }
+    }
+
+    pub const fn from_mk3_byte(val: u8) -> Option<Self> {
+        match val {
+            0x00 => Some(Self::Custom1),
+            0x01 => Some(Self::Volume),
+            0x02 => Some(Self::Device),
+            0x03 => Some(Self::Pan),
+            0x04 => Some(Self::SendA),
+            0x05 => Some(Self::SendB),
+            _ => None,
+        }
+    }
+
+    pub const fn to_mk4_byte(self) -> Option<u8> {
+        match self {
+            Self::Volume => Some(0x01),
+            Self::Custom1 => Some(0x06),
+            Self::Custom2 => Some(0x07),
+            Self::Custom3 => Some(0x08),
+            Self::Custom4 => Some(0x09),
+            Self::Device | Self::Pan | Self::SendA | Self::SendB => None,
         }
     }
 
@@ -892,10 +1120,22 @@ impl FaderMode {
     pub const fn display_label(self) -> &'static str {
         match self {
             Self::Volume => "Volume",
+            Self::Device => "Device",
+            Self::Pan => "Pan",
+            Self::SendA => "Send A",
+            Self::SendB => "Send B",
             Self::Custom1 => "Custom 1",
             Self::Custom2 => "Custom 2",
             Self::Custom3 => "Custom 3",
             Self::Custom4 => "Custom 4",
+        }
+    }
+
+    pub const fn display_label_for(self, model: DeviceModel) -> &'static str {
+        if model.is_mk3() && matches!(self, Self::Custom1) {
+            "Custom"
+        } else {
+            self.display_label()
         }
     }
 }
@@ -904,6 +1144,10 @@ impl fmt::Display for FaderMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
             Self::Volume => "volume",
+            Self::Device => "device",
+            Self::Pan => "pan",
+            Self::SendA => "send_a",
+            Self::SendB => "send_b",
             Self::Custom1 => "custom_1",
             Self::Custom2 => "custom_2",
             Self::Custom3 => "custom_3",
@@ -993,11 +1237,30 @@ pub const fn encode_pot_mode_for_model(model: DeviceModel, mode: PotMode) -> Opt
 /// Encode MK4 fader mode selection message (`[0xB6, 0x1F, mode]`).
 #[inline]
 pub const fn encode_fader_mode(mode: FaderMode) -> [u8; 3] {
-    [
-        0xB0 | MK4_FEATURE_CHANNEL,
-        MK4_CC_FADER_MODE,
-        mode.to_mk4_byte(),
-    ]
+    let byte = match mode.to_mk4_byte() {
+        Some(b) => b,
+        None => 0x01,
+    };
+    [0xB0 | MK4_FEATURE_CHANNEL, MK4_CC_FADER_MODE, byte]
+}
+
+/// Encode fader mode selection message for a given `DeviceModel` (`[0xBF, 0x0A, mode]` on MK3; `[0xB6, 0x1F, mode]` on MK4).
+#[inline]
+pub const fn encode_fader_mode_for_model(model: DeviceModel, mode: FaderMode) -> Option<[u8; 3]> {
+    if !model.has_faders() {
+        return None;
+    }
+    if model.is_mk4() {
+        match mode.to_mk4_byte() {
+            Some(b) => Some([0xB0 | MK4_FEATURE_CHANNEL, MK4_CC_FADER_MODE, b]),
+            None => None,
+        }
+    } else {
+        match mode.to_mk3_byte() {
+            Some(b) => Some([STATUS_CC_CH16, CC_FADER_LAYOUT_MK3, b]),
+            None => None,
+        }
+    }
 }
 
 /// Encode MK4 encoder feedback position message (`[0xBF, 21 + pot, value]`).
@@ -1031,6 +1294,38 @@ pub const fn note_to_session_pad(note: u8) -> Option<u8> {
             Some(8 + (note - SESSION_BOTTOM_ROW_START))
         }
         _ => None,
+    }
+}
+
+/// Map a pad index (`0..=15`) to its Drum layout MIDI note number (`36..=51`).
+#[inline]
+pub const fn drum_pad_to_note(pad: u8) -> Option<u8> {
+    if (pad as usize) < PAD_COUNT {
+        Some(DRUM_PAD_NOTES[pad as usize])
+    } else {
+        None
+    }
+}
+
+/// Map a Drum layout MIDI note number (`36..=51`) to its pad index (`0..=15`).
+#[inline]
+pub const fn note_to_drum_pad(note: u8) -> Option<u8> {
+    let mut i = 0;
+    while i < PAD_COUNT {
+        if DRUM_PAD_NOTES[i] == note {
+            return Some(i as u8);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Map pad index (`0..=15`) to hardware note number for `layout`.
+#[inline]
+pub const fn pad_to_note_for_layout(pad: u8, layout: PadLayout) -> Option<u8> {
+    match layout {
+        PadLayout::Drum => drum_pad_to_note(pad),
+        PadLayout::Session | PadLayout::Custom => session_pad_to_note(pad),
     }
 }
 
@@ -1071,11 +1366,30 @@ pub const fn cc_to_fader(cc: u8) -> Option<u8> {
     }
 }
 
-/// Map a fader index (`0..=8`) to its Ch 16 CC number (`5..=13`).
+/// Map a fader index (`0..=8`) to its MK4 Ch 16 CC number (`5..=13`).
 #[inline]
 pub const fn fader_to_cc(fader: u8) -> Option<u8> {
     if fader < FADER_COUNT as u8 {
         Some(FADER_CC_START + fader)
+    } else {
+        None
+    }
+}
+
+/// Map an MK3 49/61/88 fader CC (`53..=61`) to fader index (`0..=8`).
+#[inline]
+pub const fn cc_to_mk3_fader(cc: u8) -> Option<u8> {
+    match cc {
+        MK3_FADER_CC_START..=MK3_FADER_CC_END => Some(cc - MK3_FADER_CC_START),
+        _ => None,
+    }
+}
+
+/// Map a fader index (`0..=8`) to its MK3 Ch 16 CC number (`53..=61`).
+#[inline]
+pub const fn mk3_fader_to_cc(fader: u8) -> Option<u8> {
+    if fader < FADER_COUNT as u8 {
+        Some(MK3_FADER_CC_START + fader)
     } else {
         None
     }
@@ -1115,6 +1429,86 @@ pub const fn encode_pad_led(pad: u8, mode: LedMode, color: u8) -> Option<[u8; 3]
         Some(note) => Some([mode.pad_status_byte(), note, color & 0x7F]),
         None => None,
     }
+}
+
+/// Encode a pad LED message for `layout` (`Session` uses Ch 1–3; `Drum` uses Ch 10–12).
+#[inline]
+pub const fn encode_pad_led_for_layout(
+    pad: u8,
+    layout: PadLayout,
+    mode: LedMode,
+    color: u8,
+) -> Option<[u8; 3]> {
+    match layout {
+        PadLayout::Drum => match drum_pad_to_note(pad) {
+            Some(note) => Some([
+                0x90 | (DRUM_CHANNEL + mode.channel_offset()),
+                note,
+                color & 0x7F,
+            ]),
+            None => None,
+        },
+        PadLayout::Session | PadLayout::Custom => encode_pad_led(pad, mode, color),
+    }
+}
+
+/// Encode an MK4 24-bit RGB LED SysEx message (`[header..., 01, 43, target_id, r7, g7, b7, F7]`).
+pub fn encode_mk4_rgb_sysex(
+    model: DeviceModel,
+    target_id: u8,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> Option<Vec<u8>> {
+    if !model.has_rgb_sysex() {
+        return None;
+    }
+    let header = model.sysex_header()?;
+    let mut msg = Vec::with_capacity(header.len() + 7);
+    msg.extend_from_slice(&header);
+    msg.push(0x01);
+    msg.push(0x43);
+    msg.push(target_id & 0x7F);
+    msg.push((r >> 1) & 0x7F);
+    msg.push((g >> 1) & 0x7F);
+    msg.push((b >> 1) & 0x7F);
+    msg.push(0xF7);
+    Some(msg)
+}
+
+/// Encode a pad `LedState` message for `model` and `layout`, using MK4 24-bit RGB SysEx when solid RGB is requested.
+pub fn encode_pad_led_message(
+    model: DeviceModel,
+    pad: u8,
+    layout: PadLayout,
+    state: LedState,
+) -> Option<Vec<u8>> {
+    if state.mode == LedMode::Solid && model.has_rgb_sysex() {
+        if let Some((r, g, b)) = state.rgb {
+            let note = pad_to_note_for_layout(pad, layout)?;
+            return encode_mk4_rgb_sysex(model, note, r, g, b);
+        }
+    }
+    encode_pad_led_for_layout(pad, layout, state.mode, state.color).map(|b| b.to_vec())
+}
+
+/// Encode a control button `LedState` message for `model`, using MK4 24-bit RGB SysEx for fader buttons when applicable.
+pub fn encode_button_led_message(
+    model: DeviceModel,
+    addr: ButtonAddress,
+    kind: ButtonLedKind,
+    state: LedState,
+) -> Option<Vec<u8>> {
+    if kind == ButtonLedKind::Rgb
+        && state.mode == LedMode::Solid
+        && model.has_rgb_sysex()
+        && (37..=45).contains(&addr.cc)
+    {
+        if let Some((r, g, b)) = state.rgb {
+            return encode_mk4_rgb_sysex(model, addr.cc, r, g, b);
+        }
+    }
+    encode_button_led_for_kind(addr, kind, state.mode, state.color).map(|b| b.to_vec())
 }
 
 /// Encode a control button LED message (MK3 compatible helper).
@@ -1195,6 +1589,13 @@ pub enum DawMessage {
         pad: u8,
         velocity: u8,
     },
+    PadPolyAftertouch {
+        pad: u8,
+        pressure: u8,
+    },
+    PadChannelPressure {
+        pressure: u8,
+    },
     PotChange {
         pot: u8,
         value: u8,
@@ -1227,6 +1628,12 @@ impl fmt::Display for DawMessage {
             }
             Self::PadNoteOff { pad, velocity } => {
                 write!(f, "PadNoteOff(pad={pad}, vel={velocity})")
+            }
+            Self::PadPolyAftertouch { pad, pressure } => {
+                write!(f, "PadPolyAftertouch(pad={pad}, pressure={pressure})")
+            }
+            Self::PadChannelPressure { pressure } => {
+                write!(f, "PadChannelPressure(pressure={pressure})")
             }
             Self::PotChange { pot, value } => {
                 write!(f, "PotChange(pot={}, val={value})", pot + 1)
@@ -1269,6 +1676,15 @@ pub fn decode_daw_message_for_model(
         return DawMessage::Unknown;
     }
 
+    if msg.len() >= 2 && (msg[0] & 0xF0) == 0xD0 {
+        let ch = msg[0] & 0x0F;
+        if ch == 0 || ch == DRUM_CHANNEL {
+            return DawMessage::PadChannelPressure {
+                pressure: msg[1] & 0x7F,
+            };
+        }
+    }
+
     if msg.len() < 3 {
         return DawMessage::Unknown;
     }
@@ -1293,6 +1709,38 @@ pub fn decode_daw_message_for_model(
         (0x80, 0) => {
             if let Some(pad) = note_to_session_pad(d1) {
                 DawMessage::PadNoteOff { pad, velocity: d2 }
+            } else {
+                DawMessage::Unknown
+            }
+        }
+        (0x90, DRUM_CHANNEL) => {
+            if let Some(pad) = note_to_drum_pad(d1) {
+                if d2 > 0 {
+                    DawMessage::PadNoteOn { pad, velocity: d2 }
+                } else {
+                    DawMessage::PadNoteOff { pad, velocity: 0 }
+                }
+            } else {
+                DawMessage::Unknown
+            }
+        }
+        (0x80, DRUM_CHANNEL) => {
+            if let Some(pad) = note_to_drum_pad(d1) {
+                DawMessage::PadNoteOff { pad, velocity: d2 }
+            } else {
+                DawMessage::Unknown
+            }
+        }
+        (0xA0, 0) => {
+            if let Some(pad) = note_to_session_pad(d1) {
+                DawMessage::PadPolyAftertouch { pad, pressure: d2 }
+            } else {
+                DawMessage::Unknown
+            }
+        }
+        (0xA0, DRUM_CHANNEL) => {
+            if let Some(pad) = note_to_drum_pad(d1) {
+                DawMessage::PadPolyAftertouch { pad, pressure: d2 }
             } else {
                 DawMessage::Unknown
             }
@@ -1330,12 +1778,20 @@ pub fn decode_daw_message_for_model(
                     if let Some(mode) = PotMode::from_mk3_byte(d2) {
                         return DawMessage::PotModeChanged(mode);
                     }
+                } else if d1 == CC_FADER_LAYOUT_MK3 && model.has_faders() {
+                    if let Some(mode) = FaderMode::from_mk3_byte(d2) {
+                        return DawMessage::FaderModeChanged(mode);
+                    }
                 } else if d1 == CC_PAD_LAYOUT {
                     if let Some(layout) = PadLayout::from_byte(d2) {
                         return DawMessage::PadLayoutChanged(layout);
                     }
                 } else if let Some(pot) = cc_to_pot(d1) {
                     return DawMessage::PotChange { pot, value: d2 };
+                } else if model.has_faders() {
+                    if let Some(fader) = cc_to_mk3_fader(d1) {
+                        return DawMessage::FaderChange { fader, value: d2 };
+                    }
                 }
             }
 
@@ -1361,11 +1817,13 @@ pub enum LedTarget {
     Button(ButtonAddress),
 }
 
-/// Mode + palette index (`0..=127`) for an LED.
+/// Mode + palette index (`0..=127`) + optional 24-bit RGB override for an LED.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LedState {
     pub mode: LedMode,
     pub color: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<(u8, u8, u8)>,
 }
 
 impl LedState {
@@ -1374,6 +1832,16 @@ impl LedState {
         Self {
             mode,
             color: color & 0x7F,
+            rgb: None,
+        }
+    }
+
+    #[inline]
+    pub fn rgb(mode: LedMode, r: u8, g: u8, b: u8) -> Self {
+        Self {
+            mode,
+            color: nearest_palette_index(r, g, b),
+            rgb: Some((r, g, b)),
         }
     }
 
@@ -1388,7 +1856,7 @@ impl LedState {
     }
 }
 
-/// Tracks the last transmitted `(LedMode, color)` per pad and control button to
+/// Tracks the last transmitted `LedState` per pad and control button to
 /// suppress redundant MIDI writes, with `flush_all()` for initial paint and hotplug recovery.
 #[derive(Debug, Clone, Default)]
 pub struct LedCache {
@@ -1407,10 +1875,19 @@ impl LedCache {
         self.buttons.clear();
     }
 
+    /// Clear cached pad states (e.g. when switching between Session and Drum pad layouts).
+    pub fn clear_pads(&mut self) {
+        self.pads = [None; PAD_COUNT];
+    }
+
     /// Update the desired LED state for a target. Returns `Some([u8; 3])` only when the
     /// state changed compared to the last cached transmission.
     pub fn set(&mut self, target: LedTarget, state: LedState) -> Option<[u8; 3]> {
-        let normalized = LedState::new(state.mode, state.color);
+        let normalized = LedState {
+            mode: state.mode,
+            color: state.color & 0x7F,
+            rgb: state.rgb,
+        };
         match target {
             LedTarget::Pad(pad) => {
                 let idx = usize::from(pad);
@@ -1437,6 +1914,50 @@ impl LedCache {
                 self.set_button_with_kind(addr, kind, normalized.mode, normalized.color)
             }
         }
+    }
+
+    /// Update a pad LED with full `LedState` (including optional 24-bit RGB) for `model` and `layout`.
+    pub fn set_pad_state(
+        &mut self,
+        model: DeviceModel,
+        layout: PadLayout,
+        pad: u8,
+        state: LedState,
+    ) -> Option<Vec<u8>> {
+        let idx = usize::from(pad);
+        if idx >= PAD_COUNT {
+            return None;
+        }
+        let normalized = LedState {
+            mode: state.mode,
+            color: state.color & 0x7F,
+            rgb: state.rgb,
+        };
+        if self.pads[idx] == Some(normalized) {
+            return None;
+        }
+        self.pads[idx] = Some(normalized);
+        encode_pad_led_message(model, pad, layout, normalized)
+    }
+
+    /// Update a control button LED with full `LedState` and `ButtonLedKind` for `model`.
+    pub fn set_button_state_with_kind(
+        &mut self,
+        model: DeviceModel,
+        addr: ButtonAddress,
+        kind: ButtonLedKind,
+        state: LedState,
+    ) -> Option<Vec<u8>> {
+        let normalized = LedState {
+            mode: state.mode,
+            color: state.color & 0x7F,
+            rgb: state.rgb,
+        };
+        if self.buttons.get(&addr) == Some(&(kind, normalized)) {
+            return None;
+        }
+        self.buttons.insert(addr, (kind, normalized));
+        encode_button_led_message(model, addr, kind, normalized)
     }
 
     /// Convenience helper for updating a Session pad LED.
@@ -1486,6 +2007,17 @@ impl LedCache {
         out
     }
 
+    /// Snapshot of optional 24-bit RGB overrides for all 16 pads.
+    pub fn pad_rgb_snapshot(&self) -> [Option<(u8, u8, u8)>; PAD_COUNT] {
+        let mut out = [None; PAD_COUNT];
+        for (dst, slot) in out.iter_mut().zip(self.pads.iter()) {
+            if let Some(st) = slot {
+                *dst = st.rgb;
+            }
+        }
+        out
+    }
+
     /// Invoke `f` with the encoded MIDI message for every cached LED (zero allocation).
     pub fn for_each_flush(&self, mut f: impl FnMut([u8; 3])) {
         for (idx, slot) in self.pads.iter().enumerate() {
@@ -1498,6 +2030,27 @@ impl LedCache {
         for (&addr, &(kind, state)) in &self.buttons {
             if let Some(bytes) = encode_button_led_for_kind(addr, kind, state.mode, state.color) {
                 f(bytes);
+            }
+        }
+    }
+
+    /// Invoke `f` with the encoded MIDI/SysEx message for every cached LED using `model` and `layout`.
+    pub fn for_each_flush_for_model(
+        &self,
+        model: DeviceModel,
+        layout: PadLayout,
+        mut f: impl FnMut(&[u8]),
+    ) {
+        for (idx, slot) in self.pads.iter().enumerate() {
+            if let Some(state) = slot {
+                if let Some(bytes) = encode_pad_led_message(model, idx as u8, layout, *state) {
+                    f(&bytes);
+                }
+            }
+        }
+        for (&addr, &(kind, state)) in &self.buttons {
+            if let Some(bytes) = encode_button_led_message(model, addr, kind, state) {
+                f(&bytes);
             }
         }
     }
@@ -1908,5 +2461,112 @@ mod tests {
                 value: 127,
             }
         );
+    }
+
+    #[test]
+    fn mk3_full_faders_buttons_drum_aftertouch_and_rgb_sysex() {
+        let mk3_full_map = ButtonMap::for_model(DeviceModel::Mk3Full);
+        // MK3 fader layout (CC 10) and faders (CC 53..=61)
+        assert_eq!(
+            encode_fader_mode_for_model(DeviceModel::Mk3Full, FaderMode::Pan),
+            Some([0xBF, 0x0A, 0x03])
+        );
+        assert_eq!(
+            encode_fader_mode_for_model(DeviceModel::Mk3Compact, FaderMode::Volume),
+            None
+        );
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::Mk3Full, &[0xBF, 0x0A, 0x01], &mk3_full_map),
+            DawMessage::FaderModeChanged(FaderMode::Volume)
+        );
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::Mk3Full, &[0xBF, 53, 80], &mk3_full_map),
+            DawMessage::FaderChange {
+                fader: 0,
+                value: 80
+            }
+        );
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::Mk3Full, &[0xBF, 61, 127], &mk3_full_map),
+            DawMessage::FaderChange {
+                fader: 8,
+                value: 127
+            }
+        );
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::Mk3Full, &[0xBF, 37, 127], &mk3_full_map),
+            DawMessage::Button {
+                button: ControlButton::FaderButton1,
+                pressed: true,
+                value: 127
+            }
+        );
+        assert_eq!(
+            mk3_full_map.led_kind(ControlButton::FaderButton1),
+            ButtonLedKind::Rgb
+        );
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::Mk3Full, &[0xBF, 51, 127], &mk3_full_map),
+            DawMessage::Button {
+                button: ControlButton::DeviceSelect,
+                pressed: true,
+                value: 127
+            }
+        );
+
+        // Drum layout bijection & Ch 10..12 LED encoding
+        assert_eq!(drum_pad_to_note(0), Some(40));
+        assert_eq!(drum_pad_to_note(8), Some(36));
+        assert_eq!(note_to_drum_pad(36), Some(8));
+        assert_eq!(note_to_drum_pad(51), Some(7));
+        assert_eq!(
+            encode_pad_led_for_layout(8, PadLayout::Drum, LedMode::Solid, 21),
+            Some([0x99, 36, 21])
+        );
+        assert_eq!(
+            encode_pad_led_for_layout(0, PadLayout::Drum, LedMode::Flashing, 5),
+            Some([0x9A, 40, 5])
+        );
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::Mk4Full, &[0x99, 36, 100], &mk3_full_map),
+            DawMessage::PadNoteOn {
+                pad: 8,
+                velocity: 100
+            }
+        );
+
+        // Polyphonic Aftertouch (Session & Drum) and Channel Pressure
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::Mk4Full, &[0xA0, 0x60, 77], &mk3_full_map),
+            DawMessage::PadPolyAftertouch {
+                pad: 0,
+                pressure: 77
+            }
+        );
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::Mk4Full, &[0xA9, 36, 88], &mk3_full_map),
+            DawMessage::PadPolyAftertouch {
+                pad: 8,
+                pressure: 88
+            }
+        );
+        assert_eq!(
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0xD0, 64], &mk3_full_map),
+            DawMessage::PadChannelPressure { pressure: 64 }
+        );
+
+        // MK4 24-bit RGB SysEx vs MK3 palette fallback
+        let rgb_state = LedState::rgb(LedMode::Solid, 255, 128, 64);
+        assert_eq!(
+            encode_pad_led_message(DeviceModel::MiniMk4, 0, PadLayout::Session, rgb_state),
+            Some(vec![
+                0xF0, 0x00, 0x20, 0x29, 0x02, 0x13, 0x01, 0x43, 0x60, 0x7F, 0x40, 0x20, 0xF7
+            ])
+        );
+        let mk3_msg =
+            encode_pad_led_message(DeviceModel::MiniMk3, 0, PadLayout::Session, rgb_state).unwrap();
+        assert_eq!(mk3_msg.len(), 3);
+        assert_eq!(mk3_msg[0], 0x90);
+        assert_eq!(mk3_msg[1], 0x60);
     }
 }

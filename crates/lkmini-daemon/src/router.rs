@@ -11,11 +11,12 @@ use lkmini_core::oled::{
     OLED_TARGET_STATIC,
 };
 use lkmini_core::protocol::{
-    decode_daw_message_for_model, encode_fader_mode, encode_led_target_for_map,
-    encode_pad_layout_for_model, encode_pot_mode_for_model, encode_pot_value_feedback,
-    is_realtime_clock, note_to_session_pad, ButtonMap, ControlButton, DawMessage, FaderMode,
-    LedCache, LedMode, LedState, LedTarget, PadLayout, PotMode, DAW_MODE_ENTER, DAW_MODE_EXIT,
-    FADER_COUNT, MAX_CHORD_NOTES, PAD_COUNT, POT_COUNT,
+    decode_daw_message_for_model, encode_button_led_message, encode_fader_mode_for_model,
+    encode_pad_layout_for_model, encode_pad_led_message, encode_pot_mode_for_model,
+    encode_pot_value_feedback, is_realtime_clock, note_to_drum_pad, note_to_session_pad, ButtonMap,
+    ControlButton, DawMessage, FaderMode, LedCache, LedMode, LedState, LedTarget, PadLayout,
+    PotMode, DAW_MODE_ENTER, DAW_MODE_EXIT, DRUM_CHANNEL, FADER_COUNT, MAX_CHORD_NOTES,
+    MK4_DAW_DRUM_DISABLE, MK4_DAW_DRUM_ENABLE, PAD_COUNT, POT_COUNT,
 };
 use rosc::{OscMessage, OscType};
 use std::collections::BTreeMap;
@@ -87,6 +88,7 @@ pub struct Router {
     active_pot_bank_idx: Option<usize>,
     active_fader_mode: FaderMode,
     active_fader_bank_idx: Option<usize>,
+    active_pad_layout: PadLayout,
     shift_held: bool,
     button_map: ButtonMap,
     led_cache: LedCache,
@@ -140,6 +142,7 @@ impl Router {
         let active_pot_bank_idx = profile.resolve_pot_bank(active_pot_mode, bank_name);
         let active_fader_mode = FaderMode::Volume;
         let active_fader_bank_idx = profile.resolve_fader_bank(active_fader_mode, bank_name);
+        let active_pad_layout = profile.default_pad_layout;
 
         let mut router = Self {
             config,
@@ -151,6 +154,7 @@ impl Router {
             active_pot_bank_idx,
             active_fader_mode,
             active_fader_bank_idx,
+            active_pad_layout,
             shift_held: false,
             button_map,
             led_cache: LedCache::new(),
@@ -192,6 +196,10 @@ impl Router {
 
     pub fn active_fader_mode(&self) -> FaderMode {
         self.active_fader_mode
+    }
+
+    pub fn active_pad_layout(&self) -> PadLayout {
+        self.active_pad_layout
     }
 
     pub fn device_model(&self) -> DeviceModel {
@@ -261,8 +269,10 @@ impl Router {
             active_bank: self.active_bank_name().to_string(),
             active_pot_mode: self.active_pot_mode,
             active_fader_mode: self.active_fader_mode,
+            active_pad_layout: self.active_pad_layout,
             shift_held: self.shift_held,
             pad_leds: self.led_cache.pad_snapshot(),
+            pad_rgb: self.led_cache.pad_rgb_snapshot(),
             pad_pressed: self.pad_pressed,
             pots,
             faders,
@@ -282,6 +292,7 @@ impl Router {
             active_bank: self.active_bank_name().to_string(),
             active_pot_mode: self.active_pot_mode,
             active_fader_mode: self.active_fader_mode,
+            active_pad_layout: self.active_pad_layout,
             shift_held: self.shift_held,
         });
     }
@@ -352,10 +363,13 @@ impl Router {
                 info!("router shutting down");
                 self.release_all_active_notes(midi);
                 if self.connected {
-                    if self.device_model.has_oled() && self.config.midi.oled_enabled {
+                    if self.device_model.has_display() && self.config.midi.oled_enabled {
                         for frame in self.oled_cache.clear_all(self.device_model) {
                             let _ = midi.send_hardware(&frame);
                         }
+                    }
+                    if self.device_model.is_mk4() && self.active_pad_layout == PadLayout::Drum {
+                        let _ = midi.send_hardware(&MK4_DAW_DRUM_DISABLE);
                     }
                     let _ = midi.send_hardware(&DAW_MODE_EXIT);
                     self.connected = false;
@@ -440,12 +454,40 @@ impl Router {
                 }
             }
             GuiToDaemon::SelectFaderMode(mode) => {
-                if mode != self.active_fader_mode {
+                if mode != self.active_fader_mode
+                    && self.device_model.supported_fader_modes().contains(&mode)
+                {
                     self.active_fader_mode = mode;
                     if self.connected && self.device_model.has_faders() {
-                        let _ = midi.send_hardware(&encode_fader_mode(mode));
+                        if let Some(bytes) = encode_fader_mode_for_model(self.device_model, mode) {
+                            let _ = midi.send_hardware(&bytes);
+                        }
                     }
                     self.refresh_active_fader_bank();
+                    self.sync_oled_all(midi);
+                    self.emit_mode_changed();
+                    self.emit_ipc(&self.build_full_state());
+                }
+            }
+            GuiToDaemon::SelectPadLayout(layout) => {
+                if layout != self.active_pad_layout
+                    && matches!(layout, PadLayout::Session | PadLayout::Drum)
+                {
+                    self.active_pad_layout = layout;
+                    if self.connected {
+                        let _ = midi
+                            .send_hardware(&encode_pad_layout_for_model(self.device_model, layout));
+                        if self.device_model.is_mk4() {
+                            let msg = if layout == PadLayout::Drum {
+                                MK4_DAW_DRUM_ENABLE
+                            } else {
+                                MK4_DAW_DRUM_DISABLE
+                            };
+                            let _ = midi.send_hardware(&msg);
+                        }
+                    }
+                    self.led_cache.clear_pads();
+                    self.repaint_leds_diff(midi);
                     self.sync_oled_all(midi);
                     self.emit_mode_changed();
                     self.emit_ipc(&self.build_full_state());
@@ -455,20 +497,40 @@ impl Router {
                 target,
                 mode,
                 color,
+                rgb,
             } => {
                 if self.connected {
-                    if let Some(bytes) =
-                        encode_led_target_for_map(target, mode, color, &self.button_map)
-                    {
+                    let state = LedState {
+                        mode,
+                        color: color & 0x7F,
+                        rgb,
+                    };
+                    let bytes = match target {
+                        LedTarget::Pad(pad) => encode_pad_led_message(
+                            self.device_model,
+                            pad,
+                            self.active_pad_layout,
+                            state,
+                        ),
+                        LedTarget::Button(addr) => {
+                            let kind = self.button_map.led_kind_for_addr(addr);
+                            encode_button_led_message(self.device_model, addr, kind, state)
+                        }
+                    };
+                    if let Some(bytes) = bytes {
                         let _ = midi.send_hardware(&bytes);
                     }
                 }
             }
             GuiToDaemon::ClearLedPreview => {
                 if self.connected {
-                    self.led_cache.for_each_flush(|msg| {
-                        let _ = midi.send_hardware(&msg);
-                    });
+                    self.led_cache.for_each_flush_for_model(
+                        self.device_model,
+                        self.active_pad_layout,
+                        |msg| {
+                            let _ = midi.send_hardware(msg);
+                        },
+                    );
                 }
             }
             GuiToDaemon::SimulatePad { index, pressed } => {
@@ -569,6 +631,11 @@ impl Router {
         if encode_pot_mode_for_model(self.device_model, self.active_pot_mode).is_none() {
             self.active_pot_mode = PotMode::Device;
         }
+        if self.device_model.has_faders()
+            && encode_fader_mode_for_model(self.device_model, self.active_fader_mode).is_none()
+        {
+            self.active_fader_mode = FaderMode::Volume;
+        }
         self.pad_toggles = new_pad_toggles;
         self.button_toggles = new_button_toggles;
         self.takeover.clear_banks();
@@ -594,32 +661,47 @@ impl Router {
             self.active_pot_mode = PotMode::Device;
             self.refresh_active_pot_bank();
         }
+        if self.device_model.has_faders()
+            && encode_fader_mode_for_model(self.device_model, self.active_fader_mode).is_none()
+        {
+            self.active_fader_mode = FaderMode::Volume;
+            self.refresh_active_fader_bank();
+        }
         info!(
             model = %self.device_model,
             profile = %self.active_profile_name(),
             bank = %self.active_bank_name(),
             pot_mode = %self.active_pot_mode,
+            pad_layout = ?self.active_pad_layout,
             "initializing Launchkey DAW mode"
         );
         let _ = midi.send_hardware(&DAW_MODE_ENTER);
         let _ = midi.send_hardware(&encode_pad_layout_for_model(
             self.device_model,
-            PadLayout::Session,
+            self.active_pad_layout,
         ));
+        if self.device_model.is_mk4() && self.active_pad_layout == PadLayout::Drum {
+            let _ = midi.send_hardware(&MK4_DAW_DRUM_ENABLE);
+        }
         if let Some(bytes) = encode_pot_mode_for_model(self.device_model, self.active_pot_mode) {
             let _ = midi.send_hardware(&bytes);
         }
         if self.device_model.has_faders() {
-            let _ = midi.send_hardware(&encode_fader_mode(self.active_fader_mode));
+            if let Some(bytes) =
+                encode_fader_mode_for_model(self.device_model, self.active_fader_mode)
+            {
+                let _ = midi.send_hardware(&bytes);
+            }
         }
         if self.config.midi.device_model == DeviceModelSetting::Auto {
             let _ = midi.send_hardware(&UNIVERSAL_DEVICE_INQUIRY);
         }
 
         self.sync_led_cache_for_active_view();
-        self.led_cache.for_each_flush(|msg| {
-            let _ = midi.send_hardware(&msg);
-        });
+        self.led_cache
+            .for_each_flush_for_model(self.device_model, self.active_pad_layout, |msg| {
+                let _ = midi.send_hardware(msg);
+            });
         if self.device_model.has_endless_encoders() {
             self.sync_mk4_encoder_positions(midi);
         }
@@ -650,20 +732,39 @@ impl Router {
                         self.active_pot_mode = PotMode::Device;
                         self.refresh_active_pot_bank();
                     }
-                    let _ = midi
-                        .send_hardware(&encode_pad_layout_for_model(detected, PadLayout::Session));
+                    if detected.has_faders()
+                        && encode_fader_mode_for_model(detected, self.active_fader_mode).is_none()
+                    {
+                        self.active_fader_mode = FaderMode::Volume;
+                        self.refresh_active_fader_bank();
+                    }
+                    let _ = midi.send_hardware(&encode_pad_layout_for_model(
+                        detected,
+                        self.active_pad_layout,
+                    ));
+                    if detected.is_mk4() && self.active_pad_layout == PadLayout::Drum {
+                        let _ = midi.send_hardware(&MK4_DAW_DRUM_ENABLE);
+                    }
                     if let Some(pot_bytes) =
                         encode_pot_mode_for_model(detected, self.active_pot_mode)
                     {
                         let _ = midi.send_hardware(&pot_bytes);
                     }
                     if detected.has_faders() {
-                        let _ = midi.send_hardware(&encode_fader_mode(self.active_fader_mode));
+                        if let Some(fader_bytes) =
+                            encode_fader_mode_for_model(detected, self.active_fader_mode)
+                        {
+                            let _ = midi.send_hardware(&fader_bytes);
+                        }
                     }
                     self.sync_led_cache_for_active_view();
-                    self.led_cache.for_each_flush(|msg| {
-                        let _ = midi.send_hardware(&msg);
-                    });
+                    self.led_cache.for_each_flush_for_model(
+                        detected,
+                        self.active_pad_layout,
+                        |msg| {
+                            let _ = midi.send_hardware(msg);
+                        },
+                    );
                     if detected.has_endless_encoders() {
                         self.sync_mk4_encoder_positions(midi);
                     }
@@ -682,6 +783,38 @@ impl Router {
             DawMessage::PadNoteOff { pad, .. } => {
                 self.handle_pad_release(pad, midi, osc);
             }
+            DawMessage::PadPolyAftertouch { pad, pressure } => {
+                if self.config.midi.forward_aftertouch {
+                    let pad_idx = usize::from(pad);
+                    if pad_idx < PAD_COUNT {
+                        let active = self.active_pad_notes[pad_idx];
+                        for &note in active.as_slice() {
+                            let _ = midi.send_virtual(&[
+                                0xA0 | active.channel_0idx,
+                                note,
+                                pressure & 0x7F,
+                            ]);
+                        }
+                    }
+                }
+            }
+            DawMessage::PadChannelPressure { pressure } => {
+                if self.config.midi.forward_aftertouch {
+                    let mut ch_mask = 0u16;
+                    for slot in &self.active_pad_notes {
+                        if slot.len > 0 {
+                            let bit = 1u16 << (slot.channel_0idx & 0x0F);
+                            if (ch_mask & bit) == 0 {
+                                ch_mask |= bit;
+                                let _ = midi.send_virtual(&[
+                                    0xD0 | (slot.channel_0idx & 0x0F),
+                                    pressure & 0x7F,
+                                ]);
+                            }
+                        }
+                    }
+                }
+            }
             DawMessage::PotChange { pot, value } => {
                 self.handle_pot_change(pot, value, midi, osc);
             }
@@ -699,6 +832,23 @@ impl Router {
             }
             DawMessage::PadLayoutChanged(layout) => {
                 debug!(?layout, "hardware reported pad layout change");
+                if layout != self.active_pad_layout
+                    && matches!(layout, PadLayout::Session | PadLayout::Drum)
+                {
+                    self.active_pad_layout = layout;
+                    if self.connected && self.device_model.is_mk4() {
+                        let msg = if layout == PadLayout::Drum {
+                            MK4_DAW_DRUM_ENABLE
+                        } else {
+                            MK4_DAW_DRUM_DISABLE
+                        };
+                        let _ = midi.send_hardware(&msg);
+                    }
+                    self.led_cache.clear_pads();
+                    self.repaint_leds_diff(midi);
+                    self.sync_oled_all(midi);
+                    self.emit_mode_changed();
+                }
             }
             DawMessage::Button {
                 button, pressed, ..
@@ -754,8 +904,8 @@ impl Router {
                 let msg = [0x90 | ch0, *note, vel];
                 let _ = midi.send_virtual(&msg);
                 self.active_pad_notes[pad_idx].set_single(ch0, *note);
-                let active_color = color_active.index();
-                self.write_pad_led(pad, LedMode::Solid, active_color, midi);
+                let active_state = color_active.to_led_state(LedMode::Solid);
+                self.write_pad_led(pad, active_state, midi);
             }
             PadAction::Chord {
                 channel,
@@ -775,8 +925,8 @@ impl Router {
                     let _ = midi.send_virtual(&msg);
                 }
                 self.active_pad_notes[pad_idx].set_slice(ch0, notes);
-                let active_color = color_active.index();
-                self.write_pad_led(pad, LedMode::Solid, active_color, midi);
+                let active_state = color_active.to_led_state(LedMode::Solid);
+                self.write_pad_led(pad, active_state, midi);
             }
             PadAction::Cc {
                 channel,
@@ -792,15 +942,14 @@ impl Router {
                 let cc_num = *cc;
                 let on_val = *on_value;
                 let off_val = *off_value;
-                let idle = color_idle.index();
-                let active = color_active.index();
-                let active_mode = *led_mode_active;
+                let idle_state = color_idle.to_led_state(LedMode::Solid);
+                let active_state = color_active.to_led_state(*led_mode_active);
 
                 match mode {
                     TriggerMode::Momentary => {
                         let msg = [0xB0 | ch0, cc_num, on_val];
                         let _ = midi.send_virtual(&msg);
-                        self.write_pad_led(pad, active_mode, active, midi);
+                        self.write_pad_led(pad, active_state, midi);
                     }
                     TriggerMode::Toggle => {
                         let next = !self.pad_toggles[profile_idx][bank_idx][pad_idx];
@@ -809,9 +958,9 @@ impl Router {
                         let msg = [0xB0 | ch0, cc_num, val];
                         let _ = midi.send_virtual(&msg);
                         if next {
-                            self.write_pad_led(pad, active_mode, active, midi);
+                            self.write_pad_led(pad, active_state, midi);
                         } else {
-                            self.write_pad_led(pad, LedMode::Solid, idle, midi);
+                            self.write_pad_led(pad, idle_state, midi);
                         }
                     }
                 }
@@ -826,9 +975,8 @@ impl Router {
                 led_mode_active,
                 ..
             } => {
-                let idle = color_idle.index();
-                let active = color_active.index();
-                let active_mode = *led_mode_active;
+                let idle_state = color_idle.to_led_state(LedMode::Solid);
+                let active_state = color_active.to_led_state(*led_mode_active);
 
                 match mode {
                     TriggerMode::Momentary => {
@@ -839,7 +987,7 @@ impl Router {
                         if let Err(err) = osc.send_osc(osc_msg) {
                             warn!(error = %err, "failed to send pad OSC message");
                         }
-                        self.write_pad_led(pad, active_mode, active, midi);
+                        self.write_pad_led(pad, active_state, midi);
                     }
                     TriggerMode::Toggle => {
                         let next = !self.pad_toggles[profile_idx][bank_idx][pad_idx];
@@ -852,9 +1000,9 @@ impl Router {
                             warn!(error = %err, "failed to send pad toggle OSC message");
                         }
                         if next {
-                            self.write_pad_led(pad, active_mode, active, midi);
+                            self.write_pad_led(pad, active_state, midi);
                         } else {
-                            self.write_pad_led(pad, LedMode::Solid, idle, midi);
+                            self.write_pad_led(pad, idle_state, midi);
                         }
                     }
                 }
@@ -864,13 +1012,13 @@ impl Router {
                 self.switch_bank_by_name(&target, midi);
             }
             PadAction::NextBank { color_active, .. } => {
-                let active = color_active.index();
-                self.write_pad_led(pad, LedMode::Solid, active, midi);
+                let active_state = color_active.to_led_state(LedMode::Solid);
+                self.write_pad_led(pad, active_state, midi);
                 self.step_bank(1, midi);
             }
             PadAction::PrevBank { color_active, .. } => {
-                let active = color_active.index();
-                self.write_pad_led(pad, LedMode::Solid, active, midi);
+                let active_state = color_active.to_led_state(LedMode::Solid);
+                self.write_pad_led(pad, active_state, midi);
                 self.step_bank(-1, midi);
             }
             PadAction::ProfileSelect { target_profile, .. } => {
@@ -919,8 +1067,8 @@ impl Router {
             | PadAction::Chord { color_idle, .. }
             | PadAction::NextBank { color_idle, .. }
             | PadAction::PrevBank { color_idle, .. } => {
-                let idle = color_idle.index();
-                self.write_pad_led(pad, LedMode::Solid, idle, midi);
+                let idle_state = color_idle.to_led_state(LedMode::Solid);
+                self.write_pad_led(pad, idle_state, midi);
             }
             PadAction::Cc {
                 channel,
@@ -932,8 +1080,8 @@ impl Router {
             } => {
                 let msg = [0xB0 | (channel - 1), *cc, *off_value];
                 let _ = midi.send_virtual(&msg);
-                let idle = color_idle.index();
-                self.write_pad_led(pad, LedMode::Solid, idle, midi);
+                let idle_state = color_idle.to_led_state(LedMode::Solid);
+                self.write_pad_led(pad, idle_state, midi);
             }
             PadAction::Osc {
                 address,
@@ -945,9 +1093,8 @@ impl Router {
                 ..
             } => {
                 let feedback_active = self.pad_toggles[profile_idx][bank_idx][pad_idx];
-                let idle = color_idle.index();
-                let active = color_active.index();
-                let active_mode = *led_mode_active;
+                let idle_state = color_idle.to_led_state(LedMode::Solid);
+                let active_state = color_active.to_led_state(*led_mode_active);
                 if let Some(oa) = off_args {
                     let osc_msg = OscMessage {
                         addr: address.clone(),
@@ -958,9 +1105,9 @@ impl Router {
                     }
                 }
                 if feedback_active {
-                    self.write_pad_led(pad, active_mode, active, midi);
+                    self.write_pad_led(pad, active_state, midi);
                 } else {
-                    self.write_pad_led(pad, LedMode::Solid, idle, midi);
+                    self.write_pad_led(pad, idle_state, midi);
                 }
             }
             PadAction::Cc {
@@ -1161,7 +1308,11 @@ impl Router {
                             args: convert_osc_args(&args),
                         };
                         let _ = osc.send_osc(osc_msg);
-                        self.write_button_led(button, led_mode_active, color_active.index(), midi);
+                        self.write_button_led(
+                            button,
+                            color_active.to_led_state(led_mode_active),
+                            midi,
+                        );
                     } else {
                         if let Some(oa) = off_args {
                             let _ = osc.send_osc(OscMessage {
@@ -1176,12 +1327,15 @@ impl Router {
                         if feedback_active {
                             self.write_button_led(
                                 button,
-                                led_mode_active,
-                                color_active.index(),
+                                color_active.to_led_state(led_mode_active),
                                 midi,
                             );
                         } else {
-                            self.write_button_led(button, LedMode::Solid, color_idle.index(), midi);
+                            self.write_button_led(
+                                button,
+                                color_idle.to_led_state(LedMode::Solid),
+                                midi,
+                            );
                         }
                     }
                 }
@@ -1200,9 +1354,17 @@ impl Router {
                     };
                     let _ = osc.send_osc(osc_msg);
                     if next {
-                        self.write_button_led(button, led_mode_active, color_active.index(), midi);
+                        self.write_button_led(
+                            button,
+                            color_active.to_led_state(led_mode_active),
+                            midi,
+                        );
                     } else {
-                        self.write_button_led(button, LedMode::Solid, color_idle.index(), midi);
+                        self.write_button_led(
+                            button,
+                            color_idle.to_led_state(LedMode::Solid),
+                            midi,
+                        );
                     }
                 }
             },
@@ -1224,12 +1386,15 @@ impl Router {
                         if pressed {
                             self.write_button_led(
                                 button,
-                                led_mode_active,
-                                color_active.index(),
+                                color_active.to_led_state(led_mode_active),
                                 midi,
                             );
                         } else {
-                            self.write_button_led(button, LedMode::Solid, color_idle.index(), midi);
+                            self.write_button_led(
+                                button,
+                                color_idle.to_led_state(LedMode::Solid),
+                                midi,
+                            );
                         }
                     }
                     TriggerMode::Toggle => {
@@ -1246,12 +1411,15 @@ impl Router {
                         if next {
                             self.write_button_led(
                                 button,
-                                led_mode_active,
-                                color_active.index(),
+                                color_active.to_led_state(led_mode_active),
                                 midi,
                             );
                         } else {
-                            self.write_button_led(button, LedMode::Solid, color_idle.index(), midi);
+                            self.write_button_led(
+                                button,
+                                color_idle.to_led_state(LedMode::Solid),
+                                midi,
+                            );
                         }
                     }
                 }
@@ -1308,26 +1476,53 @@ impl Router {
         let d2 = bytes[2] & 0x7F;
 
         match kind {
-            0x90 if ch0 <= 2 => {
-                if let Some(pad) = note_to_session_pad(d1) {
-                    let mode = match ch0 {
-                        0 => LedMode::Solid,
-                        1 => LedMode::Flashing,
-                        _ => LedMode::Pulsing,
-                    };
-                    self.write_pad_led(pad, mode, d2, midi);
+            0x90 => {
+                let pad_and_mode = if self.active_pad_layout == PadLayout::Session && ch0 <= 2 {
+                    note_to_session_pad(d1).map(|pad| {
+                        let mode = match ch0 {
+                            0 => LedMode::Solid,
+                            1 => LedMode::Flashing,
+                            _ => LedMode::Pulsing,
+                        };
+                        (pad, mode)
+                    })
+                } else if self.active_pad_layout == PadLayout::Drum
+                    && (DRUM_CHANNEL..=DRUM_CHANNEL + 2).contains(&ch0)
+                {
+                    note_to_drum_pad(d1).map(|pad| {
+                        let mode = match ch0 - DRUM_CHANNEL {
+                            0 => LedMode::Solid,
+                            1 => LedMode::Flashing,
+                            _ => LedMode::Pulsing,
+                        };
+                        (pad, mode)
+                    })
+                } else {
+                    None
+                };
+                if let Some((pad, mode)) = pad_and_mode {
+                    self.write_pad_led(pad, LedState::new(mode, d2), midi);
                 }
             }
-            0x80 if ch0 <= 2 => {
-                if let Some(pad) = note_to_session_pad(d1) {
-                    self.write_pad_led(pad, LedMode::Solid, 0, midi);
+            0x80 => {
+                let pad = if self.active_pad_layout == PadLayout::Session && ch0 <= 2 {
+                    note_to_session_pad(d1)
+                } else if self.active_pad_layout == PadLayout::Drum
+                    && (DRUM_CHANNEL..=DRUM_CHANNEL + 2).contains(&ch0)
+                {
+                    note_to_drum_pad(d1)
+                } else {
+                    None
+                };
+                if let Some(pad) = pad {
+                    self.write_pad_led(pad, LedState::off(), midi);
                 }
             }
             0xB0 => {
                 let ch1 = ch0 + 1;
                 let profile_idx = self.active_profile_idx;
                 let active_bank_idx = self.active_bank_idx;
-                let mut pad_led_updates: Vec<(u8, LedMode, u8)> = Vec::new();
+                let mut pad_led_updates: Vec<(u8, LedState)> = Vec::new();
                 let mut updated_active_pots: Vec<(u8, f32)> = Vec::new();
                 let mut updated_active_faders: Vec<u8> = Vec::new();
 
@@ -1355,19 +1550,12 @@ impl Router {
                                     self.pad_toggles[profile_idx][b_idx][usize::from(entry.pad)] =
                                         is_on;
                                     if b_idx == active_bank_idx {
-                                        if is_on {
-                                            pad_led_updates.push((
-                                                entry.pad,
-                                                *led_mode_active,
-                                                color_active.index(),
-                                            ));
+                                        let st = if is_on {
+                                            color_active.to_led_state(*led_mode_active)
                                         } else {
-                                            pad_led_updates.push((
-                                                entry.pad,
-                                                LedMode::Solid,
-                                                color_idle.index(),
-                                            ));
-                                        }
+                                            color_idle.to_led_state(LedMode::Solid)
+                                        };
+                                        pad_led_updates.push((entry.pad, st));
                                     }
                                 }
                             }
@@ -1437,8 +1625,8 @@ impl Router {
                     }
                 }
 
-                for (pad, mode, color) in pad_led_updates {
-                    self.write_pad_led(pad, mode, color, midi);
+                for (pad, state) in pad_led_updates {
+                    self.write_pad_led(pad, state, midi);
                 }
                 for (pot, norm) in updated_active_pots {
                     if self.connected
@@ -1468,8 +1656,8 @@ impl Router {
 
         let profile_idx = self.active_profile_idx;
         let active_bank_idx = self.active_bank_idx;
-        let mut pad_led_updates: Vec<(u8, LedMode, u8)> = Vec::new();
-        let mut btn_led_updates: Vec<(ControlButton, LedMode, u8)> = Vec::new();
+        let mut pad_led_updates: Vec<(u8, LedState)> = Vec::new();
+        let mut btn_led_updates: Vec<(ControlButton, LedState)> = Vec::new();
         let mut updated_active_pots: Vec<(u8, f32)> = Vec::new();
         let mut updated_active_faders: Vec<u8> = Vec::new();
 
@@ -1489,19 +1677,12 @@ impl Router {
                         if fb == &msg.addr {
                             self.pad_toggles[profile_idx][b_idx][usize::from(entry.pad)] = is_on;
                             if b_idx == active_bank_idx {
-                                if is_on {
-                                    pad_led_updates.push((
-                                        entry.pad,
-                                        *led_mode_active,
-                                        color_active.index(),
-                                    ));
+                                let st = if is_on {
+                                    color_active.to_led_state(*led_mode_active)
                                 } else {
-                                    pad_led_updates.push((
-                                        entry.pad,
-                                        LedMode::Solid,
-                                        color_idle.index(),
-                                    ));
-                                }
+                                    color_idle.to_led_state(LedMode::Solid)
+                                };
+                                pad_led_updates.push((entry.pad, st));
                             }
                         }
                     }
@@ -1519,11 +1700,12 @@ impl Router {
                 {
                     if fb == &msg.addr {
                         self.button_toggles[profile_idx].insert(btn, is_on);
-                        if is_on {
-                            btn_led_updates.push((btn, *led_mode_active, color_active.index()));
+                        let st = if is_on {
+                            color_active.to_led_state(*led_mode_active)
                         } else {
-                            btn_led_updates.push((btn, LedMode::Solid, color_idle.index()));
-                        }
+                            color_idle.to_led_state(LedMode::Solid)
+                        };
+                        btn_led_updates.push((btn, st));
                     }
                 }
             }
@@ -1595,11 +1777,11 @@ impl Router {
             }
         }
 
-        for (pad, mode, color) in pad_led_updates {
-            self.write_pad_led(pad, mode, color, midi);
+        for (pad, state) in pad_led_updates {
+            self.write_pad_led(pad, state, midi);
         }
-        for (btn, mode, color) in btn_led_updates {
-            self.write_button_led(btn, mode, color, midi);
+        for (btn, state) in btn_led_updates {
+            self.write_button_led(btn, state, midi);
         }
         for (pot, norm) in updated_active_pots {
             if self.connected
@@ -1653,7 +1835,7 @@ impl Router {
         }
         self.repaint_leds_diff(midi);
         self.sync_oled_all(midi);
-        if self.connected && self.device_model.has_oled() && self.config.midi.oled_enabled {
+        if self.connected && self.device_model.has_display() && self.config.midi.oled_enabled {
             let bank = self.active_bank_name().to_string();
             for frame in self
                 .oled_cache
@@ -1695,17 +1877,50 @@ impl Router {
             } else {
                 PotMode::Device
             };
+        if self.device_model.has_faders()
+            && encode_fader_mode_for_model(self.device_model, self.active_fader_mode).is_none()
+        {
+            self.active_fader_mode = FaderMode::Volume;
+        }
+        let next_layout = profile.default_pad_layout;
+        let layout_changed = next_layout != self.active_pad_layout;
+        self.active_pad_layout = next_layout;
         info!(
             profile = %self.active_profile_name(),
             bank = %self.active_bank_name(),
             pot_mode = %self.active_pot_mode,
+            pad_layout = ?self.active_pad_layout,
             "switched profile"
         );
         if self.connected {
+            if layout_changed {
+                let _ = midi.send_hardware(&encode_pad_layout_for_model(
+                    self.device_model,
+                    self.active_pad_layout,
+                ));
+                if self.device_model.is_mk4() {
+                    let msg = if self.active_pad_layout == PadLayout::Drum {
+                        MK4_DAW_DRUM_ENABLE
+                    } else {
+                        MK4_DAW_DRUM_DISABLE
+                    };
+                    let _ = midi.send_hardware(&msg);
+                }
+            }
             if let Some(bytes) = encode_pot_mode_for_model(self.device_model, self.active_pot_mode)
             {
                 let _ = midi.send_hardware(&bytes);
             }
+            if self.device_model.has_faders() {
+                if let Some(bytes) =
+                    encode_fader_mode_for_model(self.device_model, self.active_fader_mode)
+                {
+                    let _ = midi.send_hardware(&bytes);
+                }
+            }
+        }
+        if layout_changed {
+            self.led_cache.clear_pads();
         }
         self.refresh_active_pot_bank();
         self.refresh_active_fader_bank();
@@ -1714,7 +1929,7 @@ impl Router {
         }
         self.repaint_leds_diff(midi);
         self.sync_oled_all(midi);
-        if self.connected && self.device_model.has_oled() && self.config.midi.oled_enabled {
+        if self.connected && self.device_model.has_display() && self.config.midi.oled_enabled {
             let prof = self.active_profile_name().to_string();
             for frame in self
                 .oled_cache
@@ -1786,8 +2001,13 @@ impl Router {
     fn sync_oled_preview_only(&mut self) {
         let l1 = self.active_profile_name().to_string();
         let l2 = format!("Bank: {}", self.active_bank_name());
+        let pot_prefix = if self.device_model.has_endless_encoders() {
+            "Enc"
+        } else {
+            "Pot"
+        };
         let l3 = format!(
-            "Enc: {}",
+            "{pot_prefix}: {}",
             self.active_pot_mode.display_label_for(self.device_model)
         );
         let _ = self.oled_cache.set_target(
@@ -1802,8 +2022,13 @@ impl Router {
     fn sync_oled_all(&mut self, midi: &mut dyn MidiSink) {
         let l1 = self.active_profile_name().to_string();
         let l2 = format!("Bank: {}", self.active_bank_name());
+        let pot_prefix = if self.device_model.has_endless_encoders() {
+            "Enc"
+        } else {
+            "Pot"
+        };
         let l3 = format!(
-            "Enc: {}",
+            "{pot_prefix}: {}",
             self.active_pot_mode.display_label_for(self.device_model)
         );
         let effective_model = if self.config.midi.oled_enabled {
@@ -1829,7 +2054,7 @@ impl Router {
             self.emit_ipc(&DaemonToGui::OledUpdate { lines: next });
         }
 
-        if self.connected && self.device_model.has_oled() && self.config.midi.oled_enabled {
+        if self.connected && self.device_model.has_display() && self.config.midi.oled_enabled {
             for pot in 0..POT_COUNT as u8 {
                 self.sync_single_encoder_oled(pot, midi);
             }
@@ -1843,7 +2068,7 @@ impl Router {
 
     fn sync_single_encoder_oled(&mut self, pot: u8, midi: &mut dyn MidiSink) {
         if !self.connected
-            || !self.device_model.has_oled()
+            || !self.device_model.has_display()
             || !self.config.midi.oled_enabled
             || pot >= POT_COUNT as u8
         {
@@ -1887,14 +2112,17 @@ impl Router {
 
     fn sync_single_fader_oled(&mut self, fader: u8, midi: &mut dyn MidiSink) {
         if !self.connected
-            || !self.device_model.has_oled()
+            || !self.device_model.has_display()
             || !self.device_model.has_faders()
             || !self.config.midi.oled_enabled
             || fader >= FADER_COUNT as u8
         {
             return;
         }
-        let title = self.active_fader_mode.display_label().to_string();
+        let title = self
+            .active_fader_mode
+            .display_label_for(self.device_model)
+            .to_string();
         let (name, val) = if let Some(fb_idx) = self.active_fader_bank_idx {
             let profile_idx = self.active_profile_idx;
             let profile = &self.config.profiles[&self.profile_names[profile_idx]];
@@ -1980,9 +2208,9 @@ impl Router {
                 color_active,
             } => {
                 if pressed {
-                    LedState::solid(color_active.index())
+                    color_active.to_led_state(LedMode::Solid)
                 } else {
-                    LedState::solid(color_idle.index())
+                    color_idle.to_led_state(LedMode::Solid)
                 }
             }
             PadAction::Cc {
@@ -2004,9 +2232,9 @@ impl Router {
                     TriggerMode::Toggle => toggled,
                 };
                 if active {
-                    LedState::new(*led_mode_active, color_active.index())
+                    color_active.to_led_state(*led_mode_active)
                 } else {
-                    LedState::solid(color_idle.index())
+                    color_idle.to_led_state(LedMode::Solid)
                 }
             }
             PadAction::BankSelect {
@@ -2015,9 +2243,9 @@ impl Router {
                 color_active,
             } => {
                 if bank.name == *target_bank {
-                    LedState::solid(color_active.index())
+                    color_active.to_led_state(LedMode::Solid)
                 } else {
-                    LedState::solid(color_idle.index())
+                    color_idle.to_led_state(LedMode::Solid)
                 }
             }
             PadAction::ProfileSelect {
@@ -2026,9 +2254,9 @@ impl Router {
                 color_active,
             } => {
                 if self.profile_names[profile_idx] == *target_profile {
-                    LedState::solid(color_active.index())
+                    color_active.to_led_state(LedMode::Solid)
                 } else {
-                    LedState::solid(color_idle.index())
+                    color_idle.to_led_state(LedMode::Solid)
                 }
             }
         }
@@ -2059,9 +2287,9 @@ impl Router {
                         ..
                     } => {
                         let st = if toggled {
-                            LedState::new(*led_mode_active, color_active.index())
+                            color_active.to_led_state(*led_mode_active)
                         } else {
-                            LedState::solid(color_idle.index())
+                            color_idle.to_led_state(LedMode::Solid)
                         };
                         Some((btn, st))
                     }
@@ -2074,15 +2302,17 @@ impl Router {
     fn sync_led_cache_for_active_view(&mut self) {
         for pad in 0..PAD_COUNT as u8 {
             let state = self.compute_pad_led(pad);
-            let _ = self.led_cache.set_pad(pad, state.mode, state.color);
+            let _ =
+                self.led_cache
+                    .set_pad_state(self.device_model, self.active_pad_layout, pad, state);
         }
 
         for (btn, st) in self.collect_button_leds() {
             if let Some(addr) = self.button_map.address(btn) {
                 let kind = self.button_map.led_kind(btn);
-                let _ = self
-                    .led_cache
-                    .set_button_with_kind(addr, kind, st.mode, st.color);
+                let _ =
+                    self.led_cache
+                        .set_button_state_with_kind(self.device_model, addr, kind, st);
             }
         }
     }
@@ -2090,23 +2320,27 @@ impl Router {
     fn repaint_leds_diff(&mut self, midi: &mut dyn MidiSink) {
         for pad in 0..PAD_COUNT as u8 {
             let state = self.compute_pad_led(pad);
-            self.write_pad_led(pad, state.mode, state.color, midi);
+            self.write_pad_led(pad, state, midi);
         }
 
         for (btn, st) in self.collect_button_leds() {
-            self.write_button_led(btn, st.mode, st.color, midi);
+            self.write_button_led(btn, st, midi);
         }
     }
 
-    fn write_pad_led(&mut self, pad: u8, mode: LedMode, color: u8, midi: &mut dyn MidiSink) {
-        if let Some(msg) = self.led_cache.set_pad(pad, mode, color) {
+    fn write_pad_led(&mut self, pad: u8, state: LedState, midi: &mut dyn MidiSink) {
+        if let Some(msg) =
+            self.led_cache
+                .set_pad_state(self.device_model, self.active_pad_layout, pad, state)
+        {
             if self.connected {
                 let _ = midi.send_hardware(&msg);
             }
             self.emit_ipc(&DaemonToGui::LedUpdate {
                 target: LedTarget::Pad(pad),
-                mode,
-                color: color & 0x7F,
+                mode: state.mode,
+                color: state.color & 0x7F,
+                rgb: state.rgb,
             });
         }
     }
@@ -2114,20 +2348,23 @@ impl Router {
     fn write_button_led(
         &mut self,
         button: ControlButton,
-        mode: LedMode,
-        color: u8,
+        state: LedState,
         midi: &mut dyn MidiSink,
     ) {
         if let Some(addr) = self.button_map.address(button) {
             let kind = self.button_map.led_kind(button);
-            if let Some(msg) = self.led_cache.set_button_with_kind(addr, kind, mode, color) {
+            if let Some(msg) =
+                self.led_cache
+                    .set_button_state_with_kind(self.device_model, addr, kind, state)
+            {
                 if self.connected {
                     let _ = midi.send_hardware(&msg);
                 }
                 self.emit_ipc(&DaemonToGui::LedUpdate {
                     target: LedTarget::Button(addr),
-                    mode,
-                    color: color & 0x7F,
+                    mode: state.mode,
+                    color: state.color & 0x7F,
+                    rgb: state.rgb,
                 });
             }
         }
@@ -3055,5 +3292,306 @@ cc = 7
             .hw
             .iter()
             .any(|m| m.starts_with(&[0xF0, 0x00, 0x20, 0x29, 0x02, 0x14, 0x04])));
+    }
+
+    #[test]
+    fn mk3_full_and_88_faders_lcd_and_buttons() {
+        let toml = r#"
+[midi]
+device_model = "auto"
+
+[osc]
+enabled = true
+target_addr = "127.0.0.1:8000"
+
+[profiles.mk3.buttons.fader_button_1]
+type = "cc"
+channel = 1
+cc = 48
+mode = "toggle"
+color_idle = "amber"
+color_active = "green"
+
+[profiles.mk3.buttons.pad_up]
+type = "next_bank"
+
+[[profiles.mk3.banks]]
+name = "bank_1"
+
+[[profiles.mk3.fader_banks]]
+name = "faders"
+modes = ["volume", "send_a"]
+
+[[profiles.mk3.fader_banks.faders]]
+fader = 0
+label = "Vox"
+type = "osc"
+address = "/track/1/volume"
+feedback_address = "/track/1/volume"
+min = 0.0
+max = 1.0
+
+[[profiles.mk3.fader_banks.faders]]
+fader = 8
+label = "Master"
+type = "cc"
+channel = 1
+cc = 7
+"#;
+        let cfg = Config::parse_str(toml, Path::new("mk3_full.toml")).unwrap();
+        let mut router = Router::new(cfg, "mk3").unwrap();
+        let mut midi = MockMidi::default();
+        let mut osc = MockOsc::default();
+
+        // Port name infers Mk3Full initially
+        assert!(router
+            .handle_event(
+                Event::DeviceConnected {
+                    port_name: Some("Launchkey MK3 49 DAW".to_string())
+                },
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert_eq!(router.device_model(), DeviceModel::Mk3Full);
+        assert!(midi.hw.contains(&vec![0xBF, 10, 1])); // MK3 Volume fader mode (Ch 16 CC 10 = 1)
+        assert!(midi.hw.contains(&vec![0xB0, 37, 13])); // FaderButton1 RGB LED (amber = 13)
+                                                        // 2x16 LCD SysEx with 02 0F header emitted
+        assert!(midi
+            .hw
+            .iter()
+            .any(|m| m.starts_with(&[0xF0, 0x00, 0x20, 0x29, 0x02, 0x0F, 0x04])));
+        midi.hw.clear();
+
+        // Device Inquiry reply for MK3 88 (0x40) upgrades to Mk3Full88 -> uses 02 12 SysEx header
+        let reply_88 = vec![
+            0xF0, 0x7E, 0x00, 0x06, 0x02, 0x00, 0x20, 0x29, 0x40, 0x01, 0x00, 0x00, 0xF7,
+        ];
+        assert!(router
+            .handle_event(Event::HardwareMidi(reply_88), &mut midi, &mut osc)
+            .is_continue());
+        assert_eq!(router.device_model(), DeviceModel::Mk3Full88);
+        assert!(midi
+            .hw
+            .iter()
+            .any(|m| m.starts_with(&[0xF0, 0x00, 0x20, 0x29, 0x02, 0x12, 0x04])));
+        midi.hw.clear();
+
+        // Switch MK3 fader mode via IPC to SendA (Ch 16 CC 10 = 4)
+        assert!(router
+            .handle_event(
+                Event::IpcCommand {
+                    client_id: 1,
+                    command: GuiToDaemon::SelectFaderMode(FaderMode::SendA),
+                },
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert_eq!(router.active_fader_mode(), FaderMode::SendA);
+        assert!(midi.hw.contains(&vec![0xBF, 10, 4]));
+        midi.hw.clear();
+
+        // MK3 faders 0 (CC 53) and 8 (CC 61) + fader button 1 (Ch 16 CC 37)
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xBF, 61, 90]), &mut midi, &mut osc,)
+            .is_continue());
+        assert_eq!(midi.virt, vec![vec![0xB0, 7, 90]]);
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0xBF, 37, 127]),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert_eq!(midi.virt[1], vec![0xB0, 48, 127]);
+        assert!(midi.hw.contains(&vec![0xB0, 37, 21])); // toggled green RGB LED
+    }
+
+    #[test]
+    fn daw_drum_layout_and_aftertouch_and_rgb_sysex() {
+        let toml = r##"
+[midi]
+device_model = "mini_mk4"
+forward_aftertouch = true
+
+[osc]
+enabled = false
+
+[profiles.main]
+default_pot_mode = "plugin"
+default_pad_layout = "session"
+
+[[profiles.main.banks]]
+name = "bank_1"
+
+[[profiles.main.banks.pads]]
+pad = 0
+type = "note"
+channel = 10
+note = 36
+color_idle = "#FF8000"
+color_active = "#00FF80"
+
+[[profiles.main.banks.pads]]
+pad = 1
+type = "chord"
+channel = 2
+notes = [60, 64]
+color_idle = "blue"
+color_active = "red"
+"##;
+        let cfg = Config::parse_str(toml, Path::new("drum_at_rgb.toml")).unwrap();
+        let mut router = Router::new(cfg, "main").unwrap();
+        let mut midi = MockMidi::default();
+        let mut osc = MockOsc::default();
+
+        assert!(router
+            .handle_event(
+                Event::DeviceConnected {
+                    port_name: Some("Launchkey Mini MK4 25 DAW".to_string()),
+                },
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        // Pad 0 idle #FF8000 emits MK4 24-bit RGB SysEx on Session note 96 (0x60)
+        assert!(midi.hw.contains(&vec![
+            0xF0, 0x00, 0x20, 0x29, 0x02, 0x13, 0x01, 0x43, 0x60, 0x7F, 0x40, 0x00, 0xF7,
+        ]));
+        midi.hw.clear();
+
+        // Switch to Drum layout -> emits MK4_DAW_DRUM_ENABLE + Drum pad mode + repaints pad 0 on Drum note 40 (top-left)
+        assert!(router
+            .handle_event(
+                Event::IpcCommand {
+                    client_id: 1,
+                    command: GuiToDaemon::SelectPadLayout(PadLayout::Drum),
+                },
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert_eq!(router.active_pad_layout(), PadLayout::Drum);
+        assert!(midi.hw.contains(&MK4_DAW_DRUM_ENABLE.to_vec()));
+        assert!(midi.hw.contains(&vec![0xB6, 0x1D, 0x01]));
+        assert!(midi.hw.contains(&vec![
+            0xF0, 0x00, 0x20, 0x29, 0x02, 0x13, 0x01, 0x43, 40, 0x7F, 0x40, 0x00, 0xF7,
+        ]));
+        midi.hw.clear();
+
+        // Virtual MIDI LED feedback on Ch 10 (0x99) for Drum pad 1 (Drum note 41)
+        assert!(router
+            .handle_event(
+                Event::VirtualMidiIn(vec![0x99, 41, 21]),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        assert!(midi.hw.contains(&vec![0x99, 41, 21]));
+        midi.hw.clear();
+
+        // Press Drum pad 0 (Ch 10 Note 40) + send Poly Aftertouch & Channel Pressure
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0x99, 40, 100]),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        // Active RGB #00FF80 on Drum note 40
+        assert!(midi.hw.contains(&vec![
+            0xF0, 0x00, 0x20, 0x29, 0x02, 0x13, 0x01, 0x43, 40, 0x00, 0x7F, 0x40, 0xF7,
+        ]));
+        midi.virt.clear();
+
+        // Poly AT on Drum Ch 10 note 40 -> forwarded as configured note 36 Poly AT [0xA9, 36, 77]
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xA9, 40, 77]), &mut midi, &mut osc,)
+            .is_continue());
+        assert_eq!(midi.virt, vec![vec![0xA9, 36, 77]]);
+        midi.virt.clear();
+
+        // Press Pad 1 (Drum note 41, Chord on Ch 2 notes 60, 64), send Channel Pressure -> forwarded on both active channels
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0x99, 41, 90]), &mut midi, &mut osc,)
+            .is_continue());
+        midi.virt.clear();
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xD9, 55]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(midi.virt.contains(&vec![0xD1, 55]));
+        assert!(midi.virt.contains(&vec![0xD9, 55]));
+
+        // Release both pads
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0x89, 40, 0]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0x89, 41, 0]), &mut midi, &mut osc)
+            .is_continue());
+        midi.hw.clear();
+
+        // Shutdown restores DAW Drum disable before DAW exit
+        assert!(router
+            .handle_event(Event::Shutdown, &mut midi, &mut osc)
+            .is_break());
+        assert!(midi.hw.contains(&MK4_DAW_DRUM_DISABLE.to_vec()));
+        assert_eq!(midi.hw.last().unwrap(), &DAW_MODE_EXIT.to_vec());
+    }
+
+    #[test]
+    fn forward_aftertouch_disabled_suppresses_pressure_and_mk3_uses_palette() {
+        let toml = r##"
+[midi]
+device_model = "mini_mk3"
+forward_aftertouch = false
+
+[osc]
+enabled = false
+
+[[profiles.main.banks]]
+name = "bank_1"
+
+[[profiles.main.banks.pads]]
+pad = 0
+type = "note"
+channel = 1
+note = 60
+color_idle = "#FF0000"
+color_active = "#00FF00"
+"##;
+        let cfg = Config::parse_str(toml, Path::new("no_at_mk3.toml")).unwrap();
+        let expected_idle = lkmini_core::palette::nearest_palette_index(255, 0, 0);
+        let mut router = Router::new(cfg, "main").unwrap();
+        let mut midi = MockMidi::default();
+        let mut osc = MockOsc::default();
+
+        assert!(router
+            .handle_event(
+                Event::DeviceConnected { port_name: None },
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        // MK3 uses nearest palette 3-byte Note On rather than MK4 RGB SysEx
+        assert!(midi.hw.contains(&vec![0x90, 96, expected_idle]));
+        assert!(!midi.hw.iter().any(|m| m.contains(&0x43)));
+
+        assert!(router
+            .handle_event(
+                Event::HardwareMidi(vec![0x90, 96, 100]),
+                &mut midi,
+                &mut osc,
+            )
+            .is_continue());
+        midi.virt.clear();
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xA0, 96, 80]), &mut midi, &mut osc,)
+            .is_continue());
+        assert!(router
+            .handle_event(Event::HardwareMidi(vec![0xD0, 80]), &mut midi, &mut osc)
+            .is_continue());
+        assert!(midi.virt.is_empty());
     }
 }

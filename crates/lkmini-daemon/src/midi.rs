@@ -548,4 +548,32 @@ mod tests {
             Some(1)
         );
     }
+
+    #[test]
+    fn matches_mk3_49_61_88_alsa_port_names() {
+        let terms = vec!["Launchkey".to_string(), "DAW".to_string()];
+        let ignore = [
+            "lkmini-daemon Out",
+            "lkmini-daemon Clock/In",
+            "lkmini-daemon",
+        ];
+
+        let mk3_49 = vec![
+            "Launchkey MK3 49:Launchkey MK3 49 MIDI 28:0".to_string(),
+            "Launchkey MK3 49:Launchkey MK3 49 DAW 28:1".to_string(),
+        ];
+        assert_eq!(
+            find_hardware_port_index(&mk3_49, None, &terms, &ignore),
+            Some(1)
+        );
+
+        let mk3_88 = vec![
+            "Launchkey MK3 88:Launchkey MK3 88 LKMK3 MIDI 28:0".to_string(),
+            "Launchkey MK3 88:Launchkey MK3 88 LKMK3 DAW Out 28:1".to_string(),
+        ];
+        assert_eq!(
+            find_hardware_port_index(&mk3_88, None, &terms, &ignore),
+            Some(1)
+        );
+    }
 }
