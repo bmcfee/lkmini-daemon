@@ -1,9 +1,10 @@
 use lkmini_core::config::{
-    ButtonAction, Config, FaderBankConfig, PadAction, PotAction, ProfileConfig,
+    ButtonAction, Color, Config, FaderBankConfig, PadAction, PotAction, ProfileConfig,
 };
 use lkmini_core::device::DeviceModel;
 use lkmini_core::error::Result;
 use lkmini_core::ipc::{atomic_write_config, DaemonToGui, GuiToDaemon, PotTelemetry};
+use lkmini_core::oled::format_static_display_lines;
 use lkmini_core::palette::palette_rgb;
 use lkmini_core::protocol::{
     midi_note_name, ControlButton, FaderMode, LedMode, LedTarget, PadLayout, PotMode, FADER_COUNT,
@@ -585,19 +586,12 @@ impl GuiState {
     /// Recompute the 3-line display status preview from current local state (used offline).
     pub fn refresh_offline_oled(&mut self) {
         let model = self.effective_device_model();
-        let pot_prefix = if model.has_endless_encoders() {
-            "Enc"
-        } else {
-            "Pot"
-        };
-        self.oled_lines = [
-            self.active_profile.clone(),
-            format!("Bank: {}", self.active_bank),
-            format!(
-                "{pot_prefix}: {}",
-                self.active_pot_mode.display_label_for(model)
-            ),
-        ];
+        self.oled_lines = format_static_display_lines(
+            model,
+            &self.active_profile,
+            &self.active_bank,
+            self.active_pot_mode,
+        );
     }
 
     pub fn active_profile_ref(&self) -> Option<&ProfileConfig> {
@@ -608,34 +602,42 @@ impl GuiState {
         self.draft_config.profiles.get_mut(&self.active_profile)
     }
 
+    fn draft_pad_color(&self, pad: u8, include_press: bool) -> Color {
+        let idx = usize::from(pad);
+        let Some(profile) = self.draft_config.profiles.get(&self.active_profile) else {
+            return Color::Palette(0);
+        };
+        let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) else {
+            return Color::Palette(0);
+        };
+        let Some(entry) = bank.pads.iter().find(|e| e.pad == pad) else {
+            return Color::Palette(0);
+        };
+        let (idle, active) = entry.action.colors();
+        let is_active = (include_press && idx < PAD_COUNT && self.pad_pressed[idx])
+            || matches!(
+                &entry.action,
+                PadAction::BankSelect { target_bank, .. } if target_bank == &self.active_bank
+            )
+            || matches!(
+                &entry.action,
+                PadAction::ProfileSelect { target_profile, .. } if target_profile == &self.active_profile
+            );
+        if is_active {
+            active
+        } else {
+            idle
+        }
+    }
+
     /// Compute pad LEDs from `draft_config`'s configured `color_idle` (for Offline Mode or live editing).
     pub fn refresh_offline_leds(&mut self) {
         let mut leds = [(LedMode::Solid, 0u8); PAD_COUNT];
         let mut rgbs = [None; PAD_COUNT];
-        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
-            if let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) {
-                for entry in &bank.pads {
-                    let idx = usize::from(entry.pad);
-                    if idx < PAD_COUNT {
-                        let (idle, active) = entry.action.colors();
-                        let chosen = match &entry.action {
-                            PadAction::BankSelect { target_bank, .. }
-                                if target_bank == &self.active_bank =>
-                            {
-                                active
-                            }
-                            PadAction::ProfileSelect { target_profile, .. }
-                                if target_profile == &self.active_profile =>
-                            {
-                                active
-                            }
-                            _ => idle,
-                        };
-                        leds[idx] = (LedMode::Solid, chosen.index());
-                        rgbs[idx] = chosen.custom_rgb();
-                    }
-                }
-            }
+        for pad in 0..PAD_COUNT as u8 {
+            let chosen = self.draft_pad_color(pad, false);
+            leds[usize::from(pad)] = (LedMode::Solid, chosen.index());
+            rgbs[usize::from(pad)] = chosen.custom_rgb();
         }
         self.pad_leds = leds;
         self.pad_rgb = rgbs;
@@ -650,29 +652,7 @@ impl GuiState {
         if self.daemon_connected && !self.is_dirty() {
             return self.pad_leds[idx];
         }
-        // In offline mode or while previewing unsaved draft edits, show draft colors (with live press highlight).
-        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
-            if let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) {
-                if let Some(entry) = bank.pads.iter().find(|e| e.pad == pad) {
-                    let (idle, active) = entry.action.colors();
-                    if self.pad_pressed[idx] {
-                        return (LedMode::Solid, active.index());
-                    }
-                    if let PadAction::BankSelect { target_bank, .. } = &entry.action {
-                        if target_bank == &self.active_bank {
-                            return (LedMode::Solid, active.index());
-                        }
-                    }
-                    if let PadAction::ProfileSelect { target_profile, .. } = &entry.action {
-                        if target_profile == &self.active_profile {
-                            return (LedMode::Solid, active.index());
-                        }
-                    }
-                    return (LedMode::Solid, idle.index());
-                }
-            }
-        }
-        (LedMode::Solid, 0)
+        (LedMode::Solid, self.draft_pad_color(pad, true).index())
     }
 
     /// Effective RGB color to render on pad `pad` in the mockup (supporting 24-bit `#RRGGBB`).
@@ -687,28 +667,7 @@ impl GuiState {
             }
             return palette_rgb(self.pad_leds[idx].1);
         }
-        if let Some(profile) = self.draft_config.profiles.get(&self.active_profile) {
-            if let Some(bank) = profile.banks.iter().find(|b| b.name == self.active_bank) {
-                if let Some(entry) = bank.pads.iter().find(|e| e.pad == pad) {
-                    let (idle, active) = entry.action.colors();
-                    let chosen = if self.pad_pressed[idx]
-                        || matches!(
-                            &entry.action,
-                            PadAction::BankSelect { target_bank, .. } if target_bank == &self.active_bank
-                        )
-                        || matches!(
-                            &entry.action,
-                            PadAction::ProfileSelect { target_profile, .. } if target_profile == &self.active_profile
-                        ) {
-                        active
-                    } else {
-                        idle
-                    };
-                    return chosen.to_rgb();
-                }
-            }
-        }
-        (0, 0, 0)
+        self.draft_pad_color(pad, true).to_rgb()
     }
 
     /// Primary label and compact technical subtitle for pad `pad`.

@@ -288,11 +288,6 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Build the effective `ButtonMap` for Launchkey Mini MK3 (backward-compatible helper).
-    pub fn build_button_map(&self) -> ButtonMap {
-        self.build_button_map_for_model(DeviceModel::MiniMk3)
-    }
-
     /// Build the effective `ButtonMap` for `model` by merging defaults with `midi.button_overrides`.
     pub fn build_button_map_for_model(&self, model: DeviceModel) -> ButtonMap {
         let mut map = ButtonMap::for_model(model);
@@ -383,6 +378,11 @@ impl Config {
     }
 
     fn validate_profile(&self, name: &str, profile: &ProfileConfig) -> Result<()> {
+        if profile.default_pad_layout == PadLayout::Custom {
+            return Err(DaemonError::ConfigValidation(format!(
+                "profile '{name}' default_pad_layout must be \"session\" or \"drum\""
+            )));
+        }
         if profile.banks.is_empty() {
             return Err(DaemonError::ConfigValidation(format!(
                 "profile '{name}' must define at least one pad bank"
@@ -1527,5 +1527,14 @@ color_active = 21
         assert!(serialized.contains("\"#FF0000\""));
         let reparsed = Config::parse_str(&serialized, Path::new("re.toml")).expect("reparse");
         assert_eq!(reparsed, cfg);
+
+        let bad_layout = r#"
+[profiles.p1]
+default_pad_layout = "custom"
+
+[[profiles.p1.banks]]
+name = "b1"
+"#;
+        assert!(Config::parse_str(bad_layout, Path::new("bad_layout.toml")).is_err());
     }
 }

@@ -936,10 +936,6 @@ impl PotMode {
         }
     }
 
-    pub const fn from_byte(val: u8) -> Option<Self> {
-        Self::from_mk3_byte(val)
-    }
-
     pub const fn to_mk4_byte(self) -> Option<u8> {
         match self {
             Self::Volume => Some(0x01),
@@ -974,21 +970,6 @@ impl PotMode {
         matches!(self, Self::Transport)
     }
 
-    pub const fn display_label(self) -> &'static str {
-        match self {
-            Self::Custom => "Custom",
-            Self::Volume => "Volume",
-            Self::Device => "Device",
-            Self::Pan => "Pan",
-            Self::SendA => "Send A",
-            Self::SendB => "Send B",
-            Self::Transport => "Transport",
-            Self::Custom2 => "Custom 2",
-            Self::Custom3 => "Custom 3",
-            Self::Custom4 => "Custom 4",
-        }
-    }
-
     pub const fn display_label_for(self, model: DeviceModel) -> &'static str {
         if model.is_mk4() {
             match self {
@@ -1004,7 +985,18 @@ impl PotMode {
                 Self::SendB => "Send B",
             }
         } else {
-            self.display_label()
+            match self {
+                Self::Custom => "Custom",
+                Self::Volume => "Volume",
+                Self::Device => "Device",
+                Self::Pan => "Pan",
+                Self::SendA => "Send A",
+                Self::SendB => "Send B",
+                Self::Transport => "Transport",
+                Self::Custom2 => "Custom 2",
+                Self::Custom3 => "Custom 3",
+                Self::Custom4 => "Custom 4",
+            }
         }
     }
 }
@@ -1117,25 +1109,23 @@ impl FaderMode {
         }
     }
 
-    pub const fn display_label(self) -> &'static str {
+    pub const fn display_label_for(self, model: DeviceModel) -> &'static str {
         match self {
             Self::Volume => "Volume",
             Self::Device => "Device",
             Self::Pan => "Pan",
             Self::SendA => "Send A",
             Self::SendB => "Send B",
-            Self::Custom1 => "Custom 1",
+            Self::Custom1 => {
+                if model.is_mk3() {
+                    "Custom"
+                } else {
+                    "Custom 1"
+                }
+            }
             Self::Custom2 => "Custom 2",
             Self::Custom3 => "Custom 3",
             Self::Custom4 => "Custom 4",
-        }
-    }
-
-    pub const fn display_label_for(self, model: DeviceModel) -> &'static str {
-        if model.is_mk3() && matches!(self, Self::Custom1) {
-            "Custom"
-        } else {
-            self.display_label()
         }
     }
 }
@@ -1188,12 +1178,6 @@ impl LedMode {
     }
 }
 
-/// Encode pad layout selection message for MK3 (`[0xBF, 0x03, mode]`).
-#[inline]
-pub const fn encode_pad_layout(layout: PadLayout) -> [u8; 3] {
-    [STATUS_CC_CH16, CC_PAD_LAYOUT, layout as u8]
-}
-
 /// Encode pad layout selection message for a given `DeviceModel`.
 #[inline]
 pub const fn encode_pad_layout_for_model(model: DeviceModel, layout: PadLayout) -> [u8; 3] {
@@ -1204,18 +1188,8 @@ pub const fn encode_pad_layout_for_model(model: DeviceModel, layout: PadLayout) 
             layout.to_mk4_byte(),
         ]
     } else {
-        encode_pad_layout(layout)
+        [STATUS_CC_CH16, CC_PAD_LAYOUT, layout as u8]
     }
-}
-
-/// Encode pot mode selection message for MK3 (`[0xBF, 0x09, mode]`).
-#[inline]
-pub const fn encode_pot_mode(mode: PotMode) -> [u8; 3] {
-    let byte = match mode.to_mk3_byte() {
-        Some(b) => b,
-        None => 0x02,
-    };
-    [STATUS_CC_CH16, CC_POT_MODE, byte]
 }
 
 /// Encode pot/encoder mode selection message for a given `DeviceModel`.
@@ -1232,16 +1206,6 @@ pub const fn encode_pot_mode_for_model(model: DeviceModel, mode: PotMode) -> Opt
             None => None,
         }
     }
-}
-
-/// Encode MK4 fader mode selection message (`[0xB6, 0x1F, mode]`).
-#[inline]
-pub const fn encode_fader_mode(mode: FaderMode) -> [u8; 3] {
-    let byte = match mode.to_mk4_byte() {
-        Some(b) => b,
-        None => 0x01,
-    };
-    [0xB0 | MK4_FEATURE_CHANNEL, MK4_CC_FADER_MODE, byte]
 }
 
 /// Encode fader mode selection message for a given `DeviceModel` (`[0xBF, 0x0A, mode]` on MK3; `[0xB6, 0x1F, mode]` on MK4).
@@ -1422,15 +1386,6 @@ pub fn palette_to_mono_brightness(color: u8) -> u8 {
     }
 }
 
-/// Encode a Session pad RGB LED message: `[0x90 | mode, note, color & 0x7F]`.
-#[inline]
-pub const fn encode_pad_led(pad: u8, mode: LedMode, color: u8) -> Option<[u8; 3]> {
-    match session_pad_to_note(pad) {
-        Some(note) => Some([mode.pad_status_byte(), note, color & 0x7F]),
-        None => None,
-    }
-}
-
 /// Encode a pad LED message for `layout` (`Session` uses Ch 1–3; `Drum` uses Ch 10–12).
 #[inline]
 pub const fn encode_pad_led_for_layout(
@@ -1448,7 +1403,10 @@ pub const fn encode_pad_led_for_layout(
             ]),
             None => None,
         },
-        PadLayout::Session | PadLayout::Custom => encode_pad_led(pad, mode, color),
+        PadLayout::Session | PadLayout::Custom => match session_pad_to_note(pad) {
+            Some(note) => Some([mode.pad_status_byte(), note, color & 0x7F]),
+            None => None,
+        },
     }
 }
 
@@ -1511,17 +1469,6 @@ pub fn encode_button_led_message(
     encode_button_led_for_kind(addr, kind, state.mode, state.color).map(|b| b.to_vec())
 }
 
-/// Encode a control button LED message (MK3 compatible helper).
-#[inline]
-pub const fn encode_button_led(addr: ButtonAddress, mode: LedMode, color: u8) -> [u8; 3] {
-    let ch = if addr.channel == 0 {
-        mode.channel_offset()
-    } else {
-        addr.channel & 0x0F
-    };
-    [0xB0 | ch, addr.cc & 0x7F, color & 0x7F]
-}
-
 /// Encode a control button LED message using its `ButtonLedKind`.
 pub fn encode_button_led_for_kind(
     addr: ButtonAddress,
@@ -1543,31 +1490,6 @@ pub fn encode_button_led_for_kind(
         }
         ButtonLedKind::DirectChannel => {
             Some([0xB0 | (addr.channel & 0x0F), addr.cc & 0x7F, color & 0x7F])
-        }
-    }
-}
-
-/// Encode any `LedTarget` update into its 3-byte MIDI message (MK3 defaults).
-#[inline]
-pub const fn encode_led_target(target: LedTarget, mode: LedMode, color: u8) -> Option<[u8; 3]> {
-    match target {
-        LedTarget::Pad(pad) => encode_pad_led(pad, mode, color),
-        LedTarget::Button(addr) => Some(encode_button_led(addr, mode, color)),
-    }
-}
-
-/// Encode any `LedTarget` update using a `ButtonMap` to determine MK3/MK4 LED encoding.
-pub fn encode_led_target_for_map(
-    target: LedTarget,
-    mode: LedMode,
-    color: u8,
-    buttons: &ButtonMap,
-) -> Option<[u8; 3]> {
-    match target {
-        LedTarget::Pad(pad) => encode_pad_led(pad, mode, color),
-        LedTarget::Button(addr) => {
-            let kind = buttons.led_kind_for_addr(addr);
-            encode_button_led_for_kind(addr, kind, mode, color)
         }
     }
 }
@@ -1656,11 +1578,6 @@ impl fmt::Display for DawMessage {
             Self::Unknown => f.write_str("Unknown"),
         }
     }
-}
-
-/// Decode a raw MIDI message received from Launchkey Mini MK3 Port 2.
-pub fn decode_daw_message(msg: &[u8], buttons: &ButtonMap) -> DawMessage {
-    decode_daw_message_for_model(DeviceModel::MiniMk3, msg, buttons)
 }
 
 /// Decode a raw MIDI message received from Launchkey MK3 or MK4 Port 2.
@@ -1857,7 +1774,7 @@ impl LedState {
 }
 
 /// Tracks the last transmitted `LedState` per pad and control button to
-/// suppress redundant MIDI writes, with `flush_all()` for initial paint and hotplug recovery.
+/// suppress redundant MIDI writes, with `flush_all_for_model()` for initial paint and hotplug recovery.
 #[derive(Debug, Clone, Default)]
 pub struct LedCache {
     pads: [Option<LedState>; PAD_COUNT],
@@ -1878,42 +1795,6 @@ impl LedCache {
     /// Clear cached pad states (e.g. when switching between Session and Drum pad layouts).
     pub fn clear_pads(&mut self) {
         self.pads = [None; PAD_COUNT];
-    }
-
-    /// Update the desired LED state for a target. Returns `Some([u8; 3])` only when the
-    /// state changed compared to the last cached transmission.
-    pub fn set(&mut self, target: LedTarget, state: LedState) -> Option<[u8; 3]> {
-        let normalized = LedState {
-            mode: state.mode,
-            color: state.color & 0x7F,
-            rgb: state.rgb,
-        };
-        match target {
-            LedTarget::Pad(pad) => {
-                let idx = usize::from(pad);
-                if idx >= PAD_COUNT {
-                    return None;
-                }
-                if self.pads[idx] == Some(normalized) {
-                    return None;
-                }
-                self.pads[idx] = Some(normalized);
-                encode_pad_led(pad, normalized.mode, normalized.color)
-            }
-            LedTarget::Button(addr) => {
-                let kind = self.buttons.get(&addr).map_or_else(
-                    || {
-                        if addr.channel == 0 {
-                            ButtonLedKind::Rgb
-                        } else {
-                            ButtonLedKind::DirectChannel
-                        }
-                    },
-                    |(k, _)| *k,
-                );
-                self.set_button_with_kind(addr, kind, normalized.mode, normalized.color)
-            }
-        }
     }
 
     /// Update a pad LED with full `LedState` (including optional 24-bit RGB) for `model` and `layout`.
@@ -1960,34 +1841,6 @@ impl LedCache {
         encode_button_led_message(model, addr, kind, normalized)
     }
 
-    /// Convenience helper for updating a Session pad LED.
-    #[inline]
-    pub fn set_pad(&mut self, pad: u8, mode: LedMode, color: u8) -> Option<[u8; 3]> {
-        self.set(LedTarget::Pad(pad), LedState::new(mode, color))
-    }
-
-    /// Convenience helper for updating a control button LED (inferring RGB vs DirectChannel).
-    #[inline]
-    pub fn set_button(&mut self, addr: ButtonAddress, mode: LedMode, color: u8) -> Option<[u8; 3]> {
-        self.set(LedTarget::Button(addr), LedState::new(mode, color))
-    }
-
-    /// Update a control button LED with an explicit `ButtonLedKind` (supporting MK4 monochrome).
-    pub fn set_button_with_kind(
-        &mut self,
-        addr: ButtonAddress,
-        kind: ButtonLedKind,
-        mode: LedMode,
-        color: u8,
-    ) -> Option<[u8; 3]> {
-        let normalized = LedState::new(mode, color);
-        if self.buttons.get(&addr) == Some(&(kind, normalized)) {
-            return None;
-        }
-        self.buttons.insert(addr, (kind, normalized));
-        encode_button_led_for_kind(addr, kind, normalized.mode, normalized.color)
-    }
-
     /// Read the cached state of a target, if any.
     pub fn get(&self, target: LedTarget) -> Option<LedState> {
         match target {
@@ -2018,22 +1871,6 @@ impl LedCache {
         out
     }
 
-    /// Invoke `f` with the encoded MIDI message for every cached LED (zero allocation).
-    pub fn for_each_flush(&self, mut f: impl FnMut([u8; 3])) {
-        for (idx, slot) in self.pads.iter().enumerate() {
-            if let Some(state) = slot {
-                if let Some(bytes) = encode_pad_led(idx as u8, state.mode, state.color) {
-                    f(bytes);
-                }
-            }
-        }
-        for (&addr, &(kind, state)) in &self.buttons {
-            if let Some(bytes) = encode_button_led_for_kind(addr, kind, state.mode, state.color) {
-                f(bytes);
-            }
-        }
-    }
-
     /// Invoke `f` with the encoded MIDI/SysEx message for every cached LED using `model` and `layout`.
     pub fn for_each_flush_for_model(
         &self,
@@ -2055,10 +1892,10 @@ impl LedCache {
         }
     }
 
-    /// Return all cached LED MIDI messages for initial paint or hotplug recovery.
-    pub fn flush_all(&self) -> Vec<[u8; 3]> {
+    /// Return all cached LED MIDI/SysEx messages for initial paint or hotplug recovery.
+    pub fn flush_all_for_model(&self, model: DeviceModel, layout: PadLayout) -> Vec<Vec<u8>> {
         let mut out = Vec::with_capacity(PAD_COUNT + self.buttons.len());
-        self.for_each_flush(|msg| out.push(msg));
+        self.for_each_flush_for_model(model, layout, |msg| out.push(msg.to_vec()));
         out
     }
 }
@@ -2096,14 +1933,38 @@ mod tests {
     fn daw_init_and_exit_bytes() {
         assert_eq!(DAW_MODE_ENTER, [0x9F, 0x0C, 0x7F]);
         assert_eq!(DAW_MODE_EXIT, [0x9F, 0x0C, 0x00]);
-        assert_eq!(encode_pad_layout(PadLayout::Custom), [0xBF, 0x03, 0x00]);
-        assert_eq!(encode_pad_layout(PadLayout::Drum), [0xBF, 0x03, 0x01]);
-        assert_eq!(encode_pad_layout(PadLayout::Session), [0xBF, 0x03, 0x02]);
-        assert_eq!(encode_pot_mode(PotMode::Volume), [0xBF, 0x09, 0x01]);
-        assert_eq!(encode_pot_mode(PotMode::Device), [0xBF, 0x09, 0x02]);
-        assert_eq!(encode_pot_mode(PotMode::Pan), [0xBF, 0x09, 0x03]);
-        assert_eq!(encode_pot_mode(PotMode::SendA), [0xBF, 0x09, 0x04]);
-        assert_eq!(encode_pot_mode(PotMode::SendB), [0xBF, 0x09, 0x05]);
+        assert_eq!(
+            encode_pad_layout_for_model(DeviceModel::MiniMk3, PadLayout::Custom),
+            [0xBF, 0x03, 0x00]
+        );
+        assert_eq!(
+            encode_pad_layout_for_model(DeviceModel::MiniMk3, PadLayout::Drum),
+            [0xBF, 0x03, 0x01]
+        );
+        assert_eq!(
+            encode_pad_layout_for_model(DeviceModel::MiniMk3, PadLayout::Session),
+            [0xBF, 0x03, 0x02]
+        );
+        assert_eq!(
+            encode_pot_mode_for_model(DeviceModel::MiniMk3, PotMode::Volume),
+            Some([0xBF, 0x09, 0x01])
+        );
+        assert_eq!(
+            encode_pot_mode_for_model(DeviceModel::MiniMk3, PotMode::Device),
+            Some([0xBF, 0x09, 0x02])
+        );
+        assert_eq!(
+            encode_pot_mode_for_model(DeviceModel::MiniMk3, PotMode::Pan),
+            Some([0xBF, 0x09, 0x03])
+        );
+        assert_eq!(
+            encode_pot_mode_for_model(DeviceModel::MiniMk3, PotMode::SendA),
+            Some([0xBF, 0x09, 0x04])
+        );
+        assert_eq!(
+            encode_pot_mode_for_model(DeviceModel::MiniMk3, PotMode::SendB),
+            Some([0xBF, 0x09, 0x05])
+        );
     }
 
     #[test]
@@ -2132,8 +1993,14 @@ mod tests {
             encode_pot_mode_for_model(DeviceModel::Mk4Full, PotMode::Pan),
             None
         );
-        assert_eq!(encode_fader_mode(FaderMode::Volume), [0xB6, 0x1F, 0x01]);
-        assert_eq!(encode_fader_mode(FaderMode::Custom4), [0xB6, 0x1F, 0x09]);
+        assert_eq!(
+            encode_fader_mode_for_model(DeviceModel::Mk4Full, FaderMode::Volume),
+            Some([0xB6, 0x1F, 0x01])
+        );
+        assert_eq!(
+            encode_fader_mode_for_model(DeviceModel::Mk4Full, FaderMode::Custom4),
+            Some([0xB6, 0x1F, 0x09])
+        );
         assert_eq!(encode_pot_value_feedback(0, 64), Some([0xBF, 21, 64]));
         assert_eq!(encode_pot_value_feedback(8, 64), None);
 
@@ -2294,38 +2161,41 @@ mod tests {
     #[test]
     fn led_channel_encoding_and_mk4_monochrome() {
         assert_eq!(
-            encode_pad_led(0, LedMode::Solid, 21),
+            encode_pad_led_for_layout(0, PadLayout::Session, LedMode::Solid, 21),
             Some([0x90, 0x60, 21])
         );
         assert_eq!(
-            encode_pad_led(0, LedMode::Flashing, 5),
+            encode_pad_led_for_layout(0, PadLayout::Session, LedMode::Flashing, 5),
             Some([0x91, 0x60, 5])
         );
         assert_eq!(
-            encode_pad_led(0, LedMode::Pulsing, 45),
+            encode_pad_led_for_layout(0, PadLayout::Session, LedMode::Pulsing, 45),
             Some([0x92, 0x60, 45])
         );
         assert_eq!(
-            encode_pad_led(15, LedMode::Solid, 0xFF),
+            encode_pad_led_for_layout(15, PadLayout::Session, LedMode::Solid, 0xFF),
             Some([0x90, 0x77, 0x7F])
         );
-        assert_eq!(encode_pad_led(16, LedMode::Solid, 5), None);
+        assert_eq!(
+            encode_pad_led_for_layout(16, PadLayout::Session, LedMode::Solid, 5),
+            None
+        );
 
         assert_eq!(
-            encode_button_led(BTN_SCENE_LAUNCH, LedMode::Solid, 21),
-            [0xB0, 104, 21]
+            encode_button_led_for_kind(BTN_SCENE_LAUNCH, ButtonLedKind::Rgb, LedMode::Solid, 21),
+            Some([0xB0, 104, 21])
         );
         assert_eq!(
-            encode_button_led(BTN_SCENE_LAUNCH, LedMode::Flashing, 21),
-            [0xB1, 104, 21]
+            encode_button_led_for_kind(BTN_SCENE_LAUNCH, ButtonLedKind::Rgb, LedMode::Flashing, 21),
+            Some([0xB1, 104, 21])
         );
         assert_eq!(
-            encode_button_led(BTN_STOP_SOLO_MUTE, LedMode::Pulsing, 5),
-            [0xB2, 105, 5]
+            encode_button_led_for_kind(BTN_STOP_SOLO_MUTE, ButtonLedKind::Rgb, LedMode::Pulsing, 5),
+            Some([0xB2, 105, 5])
         );
         assert_eq!(
-            encode_button_led(BTN_PLAY, LedMode::Solid, 127),
-            [0xBF, 115, 127]
+            encode_button_led_for_kind(BTN_PLAY, ButtonLedKind::DirectChannel, LedMode::Solid, 127),
+            Some([0xBF, 115, 127])
         );
 
         // MK4 monochrome button LEDs use Channel 4 (0xB3) for solid brightness (0/32/127)
@@ -2359,46 +2229,98 @@ mod tests {
     fn led_cache_diffing_and_flush() {
         let mut cache = LedCache::new();
 
-        assert_eq!(cache.set_pad(0, LedMode::Solid, 21), Some([0x90, 0x60, 21]));
-        assert_eq!(cache.set_pad(0, LedMode::Solid, 21), None);
         assert_eq!(
-            cache.set_pad(0, LedMode::Flashing, 21),
-            Some([0x91, 0x60, 21])
-        );
-        assert_eq!(cache.set_pad(0, LedMode::Flashing, 21), None);
-        assert_eq!(
-            cache.set_pad(0, LedMode::Flashing, 5),
-            Some([0x91, 0x60, 5])
+            cache.set_pad_state(
+                DeviceModel::MiniMk3,
+                PadLayout::Session,
+                0,
+                LedState::solid(21),
+            ),
+            Some(vec![0x90, 0x60, 21])
         );
         assert_eq!(
-            cache.set_pad(8, LedMode::Pulsing, 45),
-            Some([0x92, 0x70, 45])
+            cache.set_pad_state(
+                DeviceModel::MiniMk3,
+                PadLayout::Session,
+                0,
+                LedState::solid(21),
+            ),
+            None
         );
         assert_eq!(
-            cache.set_button(BTN_SCENE_LAUNCH, LedMode::Solid, 13),
-            Some([0xB0, 104, 13])
+            cache.set_pad_state(
+                DeviceModel::MiniMk3,
+                PadLayout::Session,
+                0,
+                LedState::new(LedMode::Flashing, 21),
+            ),
+            Some(vec![0x91, 0x60, 21])
         );
-        assert_eq!(cache.set_button(BTN_SCENE_LAUNCH, LedMode::Solid, 13), None);
         assert_eq!(
-            cache.set_button_with_kind(
+            cache.set_pad_state(
+                DeviceModel::MiniMk3,
+                PadLayout::Session,
+                0,
+                LedState::new(LedMode::Flashing, 21),
+            ),
+            None
+        );
+        assert_eq!(
+            cache.set_pad_state(
+                DeviceModel::MiniMk3,
+                PadLayout::Session,
+                0,
+                LedState::new(LedMode::Flashing, 5),
+            ),
+            Some(vec![0x91, 0x60, 5])
+        );
+        assert_eq!(
+            cache.set_pad_state(
+                DeviceModel::MiniMk3,
+                PadLayout::Session,
+                8,
+                LedState::new(LedMode::Pulsing, 45),
+            ),
+            Some(vec![0x92, 0x70, 45])
+        );
+        assert_eq!(
+            cache.set_button_state_with_kind(
+                DeviceModel::MiniMk3,
+                BTN_SCENE_LAUNCH,
+                ButtonLedKind::Rgb,
+                LedState::solid(13),
+            ),
+            Some(vec![0xB0, 104, 13])
+        );
+        assert_eq!(
+            cache.set_button_state_with_kind(
+                DeviceModel::MiniMk3,
+                BTN_SCENE_LAUNCH,
+                ButtonLedKind::Rgb,
+                LedState::solid(13),
+            ),
+            None
+        );
+        assert_eq!(
+            cache.set_button_state_with_kind(
+                DeviceModel::MiniMk4,
                 ButtonAddress {
                     channel: 0,
                     cc: 115
                 },
                 ButtonLedKind::Monochrome,
-                LedMode::Solid,
-                21
+                LedState::solid(21),
             ),
-            Some([0xB3, 115, 127])
+            Some(vec![0xB3, 115, 127])
         );
 
         assert_eq!(
-            cache.flush_all(),
+            cache.flush_all_for_model(DeviceModel::MiniMk3, PadLayout::Session),
             vec![
-                [0x91, 0x60, 5],
-                [0x92, 0x70, 45],
-                [0xB0, 104, 13],
-                [0xB3, 115, 127]
+                vec![0x91, 0x60, 5],
+                vec![0x92, 0x70, 45],
+                vec![0xB0, 104, 13],
+                vec![0xB3, 115, 127],
             ]
         );
     }
@@ -2407,40 +2329,40 @@ mod tests {
     fn decode_daw_messages_and_button_overrides() {
         let mut map = ButtonMap::default();
         assert_eq!(
-            decode_daw_message(&[0x90, 0x60, 100], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0x90, 0x60, 100], &map),
             DawMessage::PadNoteOn {
                 pad: 0,
                 velocity: 100
             }
         );
         assert_eq!(
-            decode_daw_message(&[0x90, 0x60, 0], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0x90, 0x60, 0], &map),
             DawMessage::PadNoteOff {
                 pad: 0,
                 velocity: 0
             }
         );
         assert_eq!(
-            decode_daw_message(&[0x80, 0x77, 64], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0x80, 0x77, 64], &map),
             DawMessage::PadNoteOff {
                 pad: 15,
                 velocity: 64
             }
         );
         assert_eq!(
-            decode_daw_message(&[0xBF, 21, 64], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0xBF, 21, 64], &map),
             DawMessage::PotChange { pot: 0, value: 64 }
         );
         assert_eq!(
-            decode_daw_message(&[0xBF, 28, 127], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0xBF, 28, 127], &map),
             DawMessage::PotChange { pot: 7, value: 127 }
         );
         assert_eq!(
-            decode_daw_message(&[0xBF, 0x09, 0x03], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0xBF, 0x09, 0x03], &map),
             DawMessage::PotModeChanged(PotMode::Pan)
         );
         assert_eq!(
-            decode_daw_message(&[0xBF, 115, 127], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0xBF, 115, 127], &map),
             DawMessage::Button {
                 button: ControlButton::Play,
                 pressed: true,
@@ -2450,11 +2372,11 @@ mod tests {
 
         map.set(ControlButton::Play, ButtonAddress { channel: 0, cc: 50 });
         assert_eq!(
-            decode_daw_message(&[0xBF, 115, 127], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0xBF, 115, 127], &map),
             DawMessage::Unknown
         );
         assert_eq!(
-            decode_daw_message(&[0xB0, 50, 127], &map),
+            decode_daw_message_for_model(DeviceModel::MiniMk3, &[0xB0, 50, 127], &map),
             DawMessage::Button {
                 button: ControlButton::Play,
                 pressed: true,

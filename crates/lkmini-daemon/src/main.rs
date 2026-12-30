@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-/// Standalone headless Linux MIDI/OSC daemon for Novation Launchkey Mini MK3 & Launchkey MK4.
+/// Standalone headless Linux MIDI/OSC daemon for Novation Launchkey MK3 & MK4.
 #[derive(Debug, Parser)]
 #[command(name = "lkmini-daemon", version, about)]
 struct Cli {
@@ -231,6 +231,7 @@ fn cmd_dump_daw(cli: &Cli) -> Result<()> {
                             || lkmini_core::protocol::ButtonMap::for_model(model),
                             |c| c.build_button_map_for_model(model),
                         );
+                        hw_out.send(&encode_pad_layout_for_model(model, PadLayout::Session))?;
                         println!("Detected hardware model: {model}");
                     }
                 }

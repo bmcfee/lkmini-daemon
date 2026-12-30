@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::device::DeviceModel;
+use crate::protocol::PotMode;
 
 /// SysEx command byte to configure or trigger an MK4 OLED target.
 pub const OLED_CMD_CONFIG: u8 = 0x04;
@@ -63,6 +64,25 @@ fn sanitize_oled_string(text: &str) -> String {
     String::from_utf8(bytes).unwrap_or_default()
 }
 
+/// Format the 3-line stationary status display for `model` (`Enc:` on MK4, `Pot:` on MK3).
+pub fn format_static_display_lines(
+    model: DeviceModel,
+    profile: &str,
+    bank: &str,
+    pot_mode: PotMode,
+) -> [String; 3] {
+    let pot_prefix = if model.has_endless_encoders() {
+        "Enc"
+    } else {
+        "Pot"
+    };
+    [
+        profile.to_string(),
+        format!("Bank: {bank}"),
+        format!("{pot_prefix}: {}", pot_mode.display_label_for(model)),
+    ]
+}
+
 /// Encode an MK4 OLED Configure Display SysEx message (`04h`).
 pub fn encode_configure_display(model: DeviceModel, target: u8, config: u8) -> Option<Vec<u8>> {
     if !model.has_oled() {
@@ -108,8 +128,7 @@ pub fn encode_display_text(
     Some(msg)
 }
 
-/// Encode an MK3 2x16 LCD default line message (`[header..., 0x04, line, text..., 0xF7]`).
-pub fn encode_mk3_lcd_line(model: DeviceModel, line: u8, text: &str) -> Option<Vec<u8>> {
+fn encode_mk3_lcd_frame(model: DeviceModel, cmd: u8, index: u8, text: &str) -> Option<Vec<u8>> {
     if !model.has_mk3_lcd() {
         return None;
     }
@@ -117,11 +136,16 @@ pub fn encode_mk3_lcd_line(model: DeviceModel, line: u8, text: &str) -> Option<V
     let sanitized = sanitize_oled_text(text, OLED_MAX_LINE_CHARS);
     let mut msg = Vec::with_capacity(header.len() + 3 + sanitized.len());
     msg.extend_from_slice(&header);
-    msg.push(MK3_LCD_CMD_DEFAULT);
-    msg.push(line & 0x01);
+    msg.push(cmd);
+    msg.push(index);
     msg.extend_from_slice(&sanitized);
     msg.push(0xF7);
     Some(msg)
+}
+
+/// Encode an MK3 2x16 LCD default line message (`[header..., 0x04, line, text..., 0xF7]`).
+pub fn encode_mk3_lcd_line(model: DeviceModel, line: u8, text: &str) -> Option<Vec<u8>> {
+    encode_mk3_lcd_frame(model, MK3_LCD_CMD_DEFAULT, line & 0x01, text)
 }
 
 /// Encode an MK3 2x16 LCD parameter name message (`[header..., 0x07, idx, text..., 0xF7]`).
@@ -130,18 +154,7 @@ pub fn encode_mk3_lcd_param_name(
     control_idx: u8,
     name: &str,
 ) -> Option<Vec<u8>> {
-    if !model.has_mk3_lcd() {
-        return None;
-    }
-    let header = model.sysex_header()?;
-    let sanitized = sanitize_oled_text(name, OLED_MAX_LINE_CHARS);
-    let mut msg = Vec::with_capacity(header.len() + 3 + sanitized.len());
-    msg.extend_from_slice(&header);
-    msg.push(MK3_LCD_CMD_PARAM_NAME);
-    msg.push(control_idx & 0x7F);
-    msg.extend_from_slice(&sanitized);
-    msg.push(0xF7);
-    Some(msg)
+    encode_mk3_lcd_frame(model, MK3_LCD_CMD_PARAM_NAME, control_idx & 0x7F, name)
 }
 
 /// Encode an MK3 2x16 LCD parameter value message (`[header..., 0x08, idx, text..., 0xF7]`).
@@ -150,18 +163,48 @@ pub fn encode_mk3_lcd_param_value(
     control_idx: u8,
     value: &str,
 ) -> Option<Vec<u8>> {
-    if !model.has_mk3_lcd() {
-        return None;
+    encode_mk3_lcd_frame(model, MK3_LCD_CMD_PARAM_VALUE, control_idx & 0x7F, value)
+}
+
+fn encode_mk3_lcd_target_diff(
+    model: DeviceModel,
+    target: u8,
+    prev: Option<&[String]>,
+    next: &[String],
+) -> Vec<Vec<u8>> {
+    let mut msgs = Vec::new();
+    if target == OLED_TARGET_STATIC {
+        let l0 = next.first().map(String::as_str).unwrap_or("");
+        let l1 = next.get(1).map(String::as_str).unwrap_or("");
+        let prev0 = prev.and_then(|v| v.first()).map(String::as_str);
+        let prev1 = prev.and_then(|v| v.get(1)).map(String::as_str);
+        if prev0 != Some(l0) {
+            if let Some(m) = encode_mk3_lcd_line(model, 0, l0) {
+                msgs.push(m);
+            }
+        }
+        if prev1 != Some(l1) {
+            if let Some(m) = encode_mk3_lcd_line(model, 1, l1) {
+                msgs.push(m);
+            }
+        }
+    } else if let Some(ctrl_idx) = mk3_lcd_control_index(target) {
+        let name = next.get(1).map(String::as_str).unwrap_or("");
+        let val = next.get(2).map(String::as_str).unwrap_or("");
+        let prev_name = prev.and_then(|v| v.get(1)).map(String::as_str);
+        let prev_val = prev.and_then(|v| v.get(2)).map(String::as_str);
+        if prev_name != Some(name) {
+            if let Some(m) = encode_mk3_lcd_param_name(model, ctrl_idx, name) {
+                msgs.push(m);
+            }
+        }
+        if prev_val != Some(val) {
+            if let Some(m) = encode_mk3_lcd_param_value(model, ctrl_idx, val) {
+                msgs.push(m);
+            }
+        }
     }
-    let header = model.sysex_header()?;
-    let sanitized = sanitize_oled_text(value, OLED_MAX_LINE_CHARS);
-    let mut msg = Vec::with_capacity(header.len() + 3 + sanitized.len());
-    msg.extend_from_slice(&header);
-    msg.push(MK3_LCD_CMD_PARAM_VALUE);
-    msg.push(control_idx & 0x7F);
-    msg.extend_from_slice(&sanitized);
-    msg.push(0xF7);
-    Some(msg)
+    msgs
 }
 
 fn mk3_lcd_control_index(target: u8) -> Option<u8> {
@@ -265,71 +308,18 @@ impl OledCache {
         config: u8,
         sanitized: Vec<String>,
     ) -> Vec<Vec<u8>> {
-        let mut msgs = Vec::new();
-        let prev_lines = self.targets.get(&target).map(|(_, l)| l.clone());
-
-        if target == OLED_TARGET_STATIC {
-            let l0 = sanitized.first().map(String::as_str).unwrap_or("");
-            let l1 = sanitized.get(1).map(String::as_str).unwrap_or("");
-            let prev0 = prev_lines
-                .as_ref()
-                .and_then(|v| v.first())
-                .map(String::as_str);
-            let prev1 = prev_lines
-                .as_ref()
-                .and_then(|v| v.get(1))
-                .map(String::as_str);
-            if prev0 != Some(l0) {
-                if let Some(m) = encode_mk3_lcd_line(model, 0, l0) {
-                    msgs.push(m);
-                }
-            }
-            if prev1 != Some(l1) {
-                if let Some(m) = encode_mk3_lcd_line(model, 1, l1) {
-                    msgs.push(m);
-                }
-            }
-        } else if let Some(ctrl_idx) = mk3_lcd_control_index(target) {
-            let name = sanitized.get(1).map(String::as_str).unwrap_or("");
-            let val = sanitized.get(2).map(String::as_str).unwrap_or("");
-            let prev_name = prev_lines
-                .as_ref()
-                .and_then(|v| v.get(1))
-                .map(String::as_str);
-            let prev_val = prev_lines
-                .as_ref()
-                .and_then(|v| v.get(2))
-                .map(String::as_str);
-            if prev_name != Some(name) {
-                if let Some(m) = encode_mk3_lcd_param_name(model, ctrl_idx, name) {
-                    msgs.push(m);
-                }
-            }
-            if prev_val != Some(val) {
-                if let Some(m) = encode_mk3_lcd_param_value(model, ctrl_idx, val) {
-                    msgs.push(m);
-                }
-            }
-        }
-
+        let prev_lines = self.targets.get(&target).map(|(_, l)| l.as_slice());
+        let msgs = encode_mk3_lcd_target_diff(model, target, prev_lines, &sanitized);
         if !msgs.is_empty() {
             self.targets.insert(target, (config, sanitized));
         }
         msgs
     }
 
-    /// Emit an uncached transient 2-line popup / notification on MK4 OLED or MK3 2x16 LCD.
+    /// Emit an uncached transient 2-line popup on MK4 OLED (`has_oled()`).
+    ///
+    /// MK3 2x16 LCDs have no transient overlay target, so callers update default lines directly via `set_target`.
     pub fn trigger_temp(&self, model: DeviceModel, line1: &str, line2: &str) -> Vec<Vec<u8>> {
-        if model.has_mk3_lcd() {
-            let mut msgs = Vec::with_capacity(2);
-            if let Some(m) = encode_mk3_lcd_line(model, 0, line1) {
-                msgs.push(m);
-            }
-            if let Some(m) = encode_mk3_lcd_line(model, 1, line2) {
-                msgs.push(m);
-            }
-            return msgs;
-        }
         if !model.has_oled() {
             return Vec::new();
         }
@@ -354,37 +344,7 @@ impl OledCache {
         if model.has_mk3_lcd() {
             let mut msgs = Vec::new();
             for (&target, (_, lines)) in &self.targets {
-                if target == OLED_TARGET_STATIC {
-                    if let Some(m) = encode_mk3_lcd_line(
-                        model,
-                        0,
-                        lines.first().map(String::as_str).unwrap_or(""),
-                    ) {
-                        msgs.push(m);
-                    }
-                    if let Some(m) = encode_mk3_lcd_line(
-                        model,
-                        1,
-                        lines.get(1).map(String::as_str).unwrap_or(""),
-                    ) {
-                        msgs.push(m);
-                    }
-                } else if let Some(ctrl_idx) = mk3_lcd_control_index(target) {
-                    if let Some(m) = encode_mk3_lcd_param_name(
-                        model,
-                        ctrl_idx,
-                        lines.get(1).map(String::as_str).unwrap_or(""),
-                    ) {
-                        msgs.push(m);
-                    }
-                    if let Some(m) = encode_mk3_lcd_param_value(
-                        model,
-                        ctrl_idx,
-                        lines.get(2).map(String::as_str).unwrap_or(""),
-                    ) {
-                        msgs.push(m);
-                    }
-                }
+                msgs.extend(encode_mk3_lcd_target_diff(model, target, None, lines));
             }
             return msgs;
         }
@@ -600,5 +560,32 @@ mod tests {
         );
         assert_eq!(cache.flush_all(DeviceModel::Mk3Full).len(), 4);
         assert_eq!(cache.clear_all(DeviceModel::Mk3Full).len(), 2);
+
+        // Transient overlay popup is MK4 OLED-only and must not overwrite MK3 2x16 LCD lines
+        assert!(cache
+            .trigger_temp(DeviceModel::Mk3Full, "Bank", "mixer")
+            .is_empty());
+        assert_eq!(
+            cache
+                .trigger_temp(DeviceModel::MiniMk4, "Bank", "mixer")
+                .len(),
+            4
+        );
+        assert_eq!(
+            format_static_display_lines(DeviceModel::Mk3Full, "reaper", "drums", PotMode::Device),
+            [
+                "reaper".to_string(),
+                "Bank: drums".to_string(),
+                "Pot: Device".to_string()
+            ]
+        );
+        assert_eq!(
+            format_static_display_lines(DeviceModel::Mk4Full, "reaper", "drums", PotMode::Device),
+            [
+                "reaper".to_string(),
+                "Bank: drums".to_string(),
+                "Enc: Plugin".to_string()
+            ]
+        );
     }
 }

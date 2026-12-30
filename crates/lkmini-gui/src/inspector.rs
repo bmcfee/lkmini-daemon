@@ -7,7 +7,7 @@ use lkmini_core::device::{DeviceModel, DeviceModelSetting};
 use lkmini_core::palette::palette_rgb;
 use lkmini_core::presets::{presets_for, OscPresetGroup, OscPresetKind};
 use lkmini_core::protocol::{
-    midi_note_name, ButtonLedKind, ControlButton, LedMode, LedTarget, MAX_CHORD_NOTES,
+    midi_note_name, ButtonLedKind, ControlButton, LedMode, LedTarget, PadLayout, MAX_CHORD_NOTES,
 };
 
 use crate::client::IpcClient;
@@ -633,7 +633,9 @@ fn show_fader_inspector(ui: &mut egui::Ui, fader: u8, state: &mut GuiState) {
     };
     ui.heading(format!(
         "{title} ({} / {})",
-        state.active_fader_mode.display_label(),
+        state
+            .active_fader_mode
+            .display_label_for(state.effective_device_model()),
         state.active_bank
     ));
     ui.separator();
@@ -1462,6 +1464,19 @@ pub fn show_settings_dialog(ctx: &egui::Context, state: &mut GuiState) {
                         }
                     }
                 });
+            if let Some(profile) = state.active_profile_mut() {
+                let mut layout = profile.default_pad_layout;
+                egui::ComboBox::from_label("Default Pad Layout (Active Profile)")
+                    .selected_text(match layout {
+                        PadLayout::Drum => "Drum",
+                        PadLayout::Session | PadLayout::Custom => "Session",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut layout, PadLayout::Session, "Session");
+                        ui.selectable_value(&mut layout, PadLayout::Drum, "Drum");
+                    });
+                profile.default_pad_layout = layout;
+            }
             ui.separator();
             ui.label(
                 egui::RichText::new(

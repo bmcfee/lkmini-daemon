@@ -2,8 +2,8 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sens
 use lkmini_core::config::ButtonAction;
 use lkmini_core::device::DeviceModel;
 use lkmini_core::ipc::GuiToDaemon;
-use lkmini_core::palette::{contrasting_text_rgb, palette_rgb};
-use lkmini_core::protocol::{ButtonLedKind, ControlButton, LedMode};
+use lkmini_core::palette::contrasting_text_rgb;
+use lkmini_core::protocol::{ButtonLedKind, ButtonMap, ControlButton, LedMode};
 use std::f32::consts::PI;
 use std::time::Duration;
 
@@ -43,16 +43,25 @@ pub fn show_hardware_mockup(ui: &mut egui::Ui, state: &mut GuiState, client: &Ip
     );
 
     let inner = outer_rect.shrink2(Vec2::new(14.0, 12.0));
+    let button_map = state.draft_config.build_button_map_for_model(model);
 
     match model {
-        DeviceModel::MiniMk3 => draw_mk3_chassis(ui, &painter, inner, state, client),
-        DeviceModel::Mk3Compact => draw_mk3_compact_chassis(ui, &painter, inner, state, client),
-        DeviceModel::Mk3Full | DeviceModel::Mk3Full88 => {
-            draw_mk3_full_chassis(ui, &painter, inner, state, client);
+        DeviceModel::MiniMk3 => draw_mk3_chassis(ui, &painter, inner, state, client, &button_map),
+        DeviceModel::Mk3Compact => {
+            draw_mk3_compact_chassis(ui, &painter, inner, state, client, &button_map);
         }
-        DeviceModel::MiniMk4 => draw_mini_mk4_chassis(ui, &painter, inner, state, client),
-        DeviceModel::Mk4Compact => draw_mk4_compact_chassis(ui, &painter, inner, state, client),
-        DeviceModel::Mk4Full => draw_mk4_full_chassis(ui, &painter, inner, state, client),
+        DeviceModel::Mk3Full | DeviceModel::Mk3Full88 => {
+            draw_mk3_full_chassis(ui, &painter, inner, state, client, &button_map);
+        }
+        DeviceModel::MiniMk4 => {
+            draw_mini_mk4_chassis(ui, &painter, inner, state, client, &button_map);
+        }
+        DeviceModel::Mk4Compact => {
+            draw_mk4_compact_chassis(ui, &painter, inner, state, client, &button_map);
+        }
+        DeviceModel::Mk4Full => {
+            draw_mk4_full_chassis(ui, &painter, inner, state, client, &button_map);
+        }
     }
 }
 
@@ -62,6 +71,7 @@ fn draw_mk3_chassis(
     inner: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     let left_w = (inner.width() * 0.13).clamp(84.0, 118.0);
     let right_w = (inner.width() * 0.15).clamp(98.0, 134.0);
@@ -81,8 +91,8 @@ fn draw_mk3_chassis(
     );
 
     draw_left_strip_mk3(ui, painter, left_rect, state);
-    draw_center_pots_and_pads(ui, painter, center_rect, state, client, false);
-    draw_right_cluster_mk3(ui, painter, right_rect, state, client);
+    draw_center_pots_and_pads(ui, painter, center_rect, state, client, button_map, false);
+    draw_right_cluster_mk3(ui, painter, right_rect, state, client, button_map);
 }
 
 fn draw_mini_mk4_chassis(
@@ -91,6 +101,7 @@ fn draw_mini_mk4_chassis(
     inner: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     let left_w = (inner.width() * 0.18).clamp(116.0, 152.0);
     let right_w = (inner.width() * 0.14).clamp(92.0, 128.0);
@@ -145,6 +156,7 @@ fn draw_mini_mk4_chassis(
         "Play",
         state,
         client,
+        button_map,
     );
     draw_control_button(
         ui,
@@ -157,6 +169,7 @@ fn draw_mini_mk4_chassis(
         "Rec",
         state,
         client,
+        button_map,
     );
 
     let strip_top = trans_y + btn_h + 10.0;
@@ -164,7 +177,7 @@ fn draw_mini_mk4_chassis(
     draw_touch_strips(painter, left_rect.min.x, strip_top, left_w, strip_h, true);
 
     // Center: 8 Encoders + Pad Up/Down beside 2x8 Pads
-    draw_center_pots_and_pads(ui, painter, center_rect, state, client, true);
+    draw_center_pots_and_pads(ui, painter, center_rect, state, client, button_map, true);
 
     // Right: Enc Up/Down + Scene Launch + Func (Stop/Solo/Mute)
     let row_gap = 8.0;
@@ -179,6 +192,7 @@ fn draw_mini_mk4_chassis(
         "Enc ^",
         state,
         client,
+        button_map,
     );
     draw_control_button(
         ui,
@@ -191,6 +205,7 @@ fn draw_mini_mk4_chassis(
         "Enc v",
         state,
         client,
+        button_map,
     );
 
     let scene_rect = Rect::from_min_size(
@@ -205,6 +220,7 @@ fn draw_mini_mk4_chassis(
         "Scene >",
         state,
         client,
+        button_map,
     );
 
     let func_rect = Rect::from_min_size(
@@ -219,6 +235,7 @@ fn draw_mini_mk4_chassis(
         "Func",
         state,
         client,
+        button_map,
     );
 }
 
@@ -228,8 +245,9 @@ fn draw_mk4_compact_chassis(
     inner: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
-    draw_mk4_upper_section(ui, painter, inner, state, client);
+    draw_mk4_upper_section(ui, painter, inner, state, client, button_map);
 }
 
 fn draw_mk4_full_chassis(
@@ -238,6 +256,7 @@ fn draw_mk4_full_chassis(
     inner: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     let split_gap = 12.0;
     let upper_h = (inner.height() * 0.56).clamp(195.0, 270.0);
@@ -250,8 +269,8 @@ fn draw_mk4_full_chassis(
         ),
     );
 
-    draw_mk4_upper_section(ui, painter, upper_rect, state, client);
-    draw_fader_mixer_strip(ui, painter, lower_rect, state, client);
+    draw_mk4_upper_section(ui, painter, upper_rect, state, client, button_map);
+    draw_fader_mixer_strip(ui, painter, lower_rect, state, client, button_map);
 }
 
 fn draw_mk3_compact_chassis(
@@ -260,8 +279,9 @@ fn draw_mk3_compact_chassis(
     inner: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
-    draw_mk3_upper_section(ui, painter, inner, state, client);
+    draw_mk3_upper_section(ui, painter, inner, state, client, button_map);
 }
 
 fn draw_mk3_full_chassis(
@@ -270,6 +290,7 @@ fn draw_mk3_full_chassis(
     inner: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     let split_gap = 12.0;
     let upper_h = (inner.height() * 0.56).clamp(195.0, 270.0);
@@ -282,8 +303,8 @@ fn draw_mk3_full_chassis(
         ),
     );
 
-    draw_mk3_upper_section(ui, painter, upper_rect, state, client);
-    draw_fader_mixer_strip(ui, painter, lower_rect, state, client);
+    draw_mk3_upper_section(ui, painter, upper_rect, state, client, button_map);
+    draw_fader_mixer_strip(ui, painter, lower_rect, state, client, button_map);
 }
 
 fn draw_mk3_upper_section(
@@ -292,6 +313,7 @@ fn draw_mk3_upper_section(
     rect: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     let right_rows: [(ControlButton, &str, ControlButton, &str); 6] = [
         (
@@ -321,7 +343,7 @@ fn draw_mk3_upper_section(
         (ControlButton::Stop, "Stop", ControlButton::Loop, "Loop"),
         (ControlButton::Play, "Play", ControlButton::Record, "Rec"),
     ];
-    draw_full_upper_section(ui, painter, rect, state, client, &right_rows);
+    draw_full_upper_section(ui, painter, rect, state, client, button_map, &right_rows);
 }
 
 fn draw_mk4_upper_section(
@@ -330,6 +352,7 @@ fn draw_mk4_upper_section(
     rect: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     let right_rows: [(ControlButton, &str, ControlButton, &str); 6] = [
         (
@@ -359,7 +382,7 @@ fn draw_mk4_upper_section(
         (ControlButton::Stop, "Stop", ControlButton::Loop, "Loop"),
         (ControlButton::Play, "Play", ControlButton::Record, "Rec"),
     ];
-    draw_full_upper_section(ui, painter, rect, state, client, &right_rows);
+    draw_full_upper_section(ui, painter, rect, state, client, button_map, &right_rows);
 }
 
 fn draw_full_upper_section(
@@ -368,6 +391,7 @@ fn draw_full_upper_section(
     rect: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
     right_rows: &[(ControlButton, &str, ControlButton, &str); 6],
 ) {
     let left_w = (rect.width() * 0.16).clamp(112.0, 146.0);
@@ -422,6 +446,7 @@ fn draw_full_upper_section(
         "Track <",
         state,
         client,
+        button_map,
     );
     draw_control_button(
         ui,
@@ -434,6 +459,7 @@ fn draw_full_upper_section(
         "Track >",
         state,
         client,
+        button_map,
     );
 
     let wheel_top = trk_y + btn_h + 8.0;
@@ -441,7 +467,7 @@ fn draw_full_upper_section(
     draw_touch_strips(painter, left_rect.min.x, wheel_top, left_w, wheel_h, false);
 
     // Center: 8 Pots/Encoders + Pad ^/v on left of 2x8 Pads
-    draw_center_pots_and_pads(ui, painter, center_rect, state, client, true);
+    draw_center_pots_and_pads(ui, painter, center_rect, state, client, button_map, true);
 
     // Right: 6x2 Control Button grid
     let rw_half = (right_w - 6.0) * 0.5;
@@ -457,6 +483,7 @@ fn draw_full_upper_section(
             l_lbl,
             state,
             client,
+            button_map,
         );
         draw_control_button(
             ui,
@@ -469,6 +496,7 @@ fn draw_full_upper_section(
             r_lbl,
             state,
             client,
+            button_map,
         );
     }
 }
@@ -479,6 +507,7 @@ fn draw_fader_mixer_strip(
     rect: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     // Subtle recessed mixer tray
     painter.rect(
@@ -514,7 +543,16 @@ fn draw_fader_mixer_strip(
         } else {
             (ControlButton::FaderButtonMode, "Arm/Sel".to_string())
         };
-        draw_control_button(ui, painter, btn_rect, btn, &default_cap, state, client);
+        draw_control_button(
+            ui,
+            painter,
+            btn_rect,
+            btn,
+            &default_cap,
+            state,
+            client,
+            button_map,
+        );
     }
 }
 
@@ -810,6 +848,7 @@ fn draw_center_pots_and_pads(
     rect: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
     show_mk4_pad_nav: bool,
 ) {
     let nav_w = if show_mk4_pad_nav { 38.0 } else { 0.0 };
@@ -852,8 +891,12 @@ fn draw_center_pots_and_pads(
         } else {
             (ControlButton::PadDown, "Pad v")
         };
-        draw_control_button(ui, painter, up_rect, up_btn, up_lbl, state, client);
-        draw_control_button(ui, painter, down_rect, down_btn, down_lbl, state, client);
+        draw_control_button(
+            ui, painter, up_rect, up_btn, up_lbl, state, client, button_map,
+        );
+        draw_control_button(
+            ui, painter, down_rect, down_btn, down_lbl, state, client, button_map,
+        );
     }
 
     let time = ui.input(|i| i.time);
@@ -1183,6 +1226,7 @@ fn draw_right_cluster_mk3(
     rect: Rect,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     let shift = state.effective_shift();
     let row_gap = 7.0;
@@ -1203,6 +1247,7 @@ fn draw_right_cluster_mk3(
         if shift { "Track <" } else { "Arp / <" },
         state,
         client,
+        button_map,
     );
     draw_control_button(
         ui,
@@ -1212,6 +1257,7 @@ fn draw_right_cluster_mk3(
         if shift { "Track >" } else { "Chord / >" },
         state,
         client,
+        button_map,
     );
 
     let r1_y = r0_y + btn_h + row_gap;
@@ -1230,6 +1276,7 @@ fn draw_right_cluster_mk3(
         if shift { "Scene Up" } else { "Scene >" },
         state,
         client,
+        button_map,
     );
 
     let r2_y = r1_y + btn_h + row_gap;
@@ -1251,6 +1298,7 @@ fn draw_right_cluster_mk3(
         },
         state,
         client,
+        button_map,
     );
 
     let r3_y = r2_y + btn_h + row_gap;
@@ -1267,6 +1315,7 @@ fn draw_right_cluster_mk3(
         "Play",
         state,
         client,
+        button_map,
     );
     let rec_btn = if shift {
         ControlButton::CaptureMidi
@@ -1281,9 +1330,11 @@ fn draw_right_cluster_mk3(
         if shift { "Capture" } else { "Rec" },
         state,
         client,
+        button_map,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_control_button(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
@@ -1292,6 +1343,7 @@ fn draw_control_button(
     default_caption: &str,
     state: &mut GuiState,
     client: &IpcClient,
+    button_map: &ButtonMap,
 ) {
     let resp = ui.interact(rect, ui.id().with(("hw_btn", button)), Sense::click());
     if resp.clicked() {
@@ -1327,33 +1379,29 @@ fn draw_control_button(
     );
 
     // Show subtle LED color indicator dot for RGB/Mono buttons when bound
-    let model = state.effective_device_model();
-    let led_kind = state
-        .draft_config
-        .build_button_map_for_model(model)
-        .led_kind(button);
+    let led_kind = button_map.led_kind(button);
     if let Some(btn_entry) = entry {
         let idle_color = match &btn_entry.action {
             ButtonAction::Osc { color_idle, .. } | ButtonAction::Cc { color_idle, .. } => {
-                Some(color_idle.index())
+                Some(*color_idle)
             }
             _ => None,
         };
-        if let Some(c) = idle_color.filter(|&c| c > 0) {
-            let dot_color = match led_kind {
-                ButtonLedKind::Monochrome => Color32::from_rgb(220, 226, 236),
-                ButtonLedKind::Rgb | ButtonLedKind::DirectChannel => {
-                    let (r, g, b) = palette_rgb(c);
-                    Color32::from_rgb(r, g, b)
+        if let Some(c) = idle_color {
+            let (r, g, b) = c.to_rgb();
+            if (r, g, b) != (0, 0, 0) {
+                let dot_color = match led_kind {
+                    ButtonLedKind::Monochrome => Color32::from_rgb(220, 226, 236),
+                    ButtonLedKind::Rgb | ButtonLedKind::DirectChannel => Color32::from_rgb(r, g, b),
+                    ButtonLedKind::None => Color32::TRANSPARENT,
+                };
+                if dot_color != Color32::TRANSPARENT {
+                    painter.circle_filled(
+                        Pos2::new(rect.min.x + 6.0, rect.min.y + 6.0),
+                        2.5,
+                        dot_color,
+                    );
                 }
-                ButtonLedKind::None => Color32::TRANSPARENT,
-            };
-            if dot_color != Color32::TRANSPARENT {
-                painter.circle_filled(
-                    Pos2::new(rect.min.x + 6.0, rect.min.y + 6.0),
-                    2.5,
-                    dot_color,
-                );
             }
         }
     }
